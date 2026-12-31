@@ -39,6 +39,7 @@
 #include "bus.h"
 #include "bus_tx.h"
 #include "kline.h"
+#include "kline_honda.h"
 #include "pinout.h"
 #include "utility.h"
 #if OPENDIAG_HAS_KLINE
@@ -120,11 +121,14 @@ typedef struct {
     uint32_t sequence;
 } kline_frame_t;
 
+static bool honda_filtered(const kline_frame_t *frame);
+
 typedef enum {
     CMD_TX,
     CMD_FIVE_BAUD,
     CMD_FAST_INIT,
     CMD_STOP_COMM,
+    CMD_HONDA,
 } kline_cmd_t;
 
 /**
@@ -246,6 +250,19 @@ static struct {
     bus_tx_control_t *active_control;
     bus_rx_epoch_t rx_epoch;
     bus_init_t req_init;
+    kline_honda_call_t honda_call;
+    struct {
+        /* A logical StartComms failure can retain the physical start. Keep
+         * both flags so a retry does not send another wake pulse. */
+        bool active, cancelled, fault, physical_started, script_started;
+        bool periodic, filter, configured_stop;
+        uint32_t generation;
+        bool (*current)(uint32_t generation);
+        honda_profile_t profile;
+        uint8_t template[KLINE_MAX_MSG], request[7];
+        size_t template_len, request_len;
+        int64_t periodic_at;
+    } honda;
     int result;
 
     kline_cfg_t cfg;
@@ -288,6 +305,13 @@ static struct {
 static bool command_blocked(void) {
     return __atomic_load_n(&g.command_timed_out, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&g.uart_tx_unresolved, __ATOMIC_ACQUIRE);
+}
+
+static bool honda_current(void) {
+    return !g.honda.fault &&
+           !__atomic_load_n(&g.honda.cancelled, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g.stop_requested, __ATOMIC_ACQUIRE) &&
+           g.honda.current && g.honda.current(g.honda.generation);
 }
 
 /* The mutex is created on the first open. Reading the counters of a bus that
@@ -994,10 +1018,17 @@ static void publish_loopback(const uint8_t *data, size_t len) {
 static int wait_before_tx(bool p3_only) {
     for (;;) {
         kline_frame_t frame;
-        if (bus_tx_cancelled(g.active_control))
+        if (bus_tx_cancelled(g.active_control) ||
+            (g.honda.active && !honda_current()))
             return BUS_ERR_CANCELLED;
         if (rx_drain(&frame)) {
-            publish(&frame);
+            if (g.honda.active) {
+                if (!honda_filtered(&frame))
+                    return BUS_ERR_RX_PENDING;
+                g.tx_answered = true;
+            } else {
+                publish(&frame);
+            }
             continue;
         }
         if (g.active_control && g.active_control->check_rx &&
@@ -1017,8 +1048,15 @@ static int wait_before_tx(bool p3_only) {
             return 0;
         if (g.active_control && deadline > now + 5000)
             deadline = now + 5000;
-        if (rx_service(deadline, &frame, false) == 1)
-            publish(&frame);
+        if (rx_service(deadline, &frame, false) == 1) {
+            if (g.honda.active) {
+                if (!honda_filtered(&frame))
+                    return BUS_ERR_RX_PENDING;
+                g.tx_answered = true;
+            } else {
+                publish(&frame);
+            }
+        }
     }
 }
 
@@ -1116,8 +1154,14 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
      * 5 baud address word into the first reply of the session that followed
      * it is not a warning, it is noise. */
     uart_events();
-    rx_discard();
-    g.pending_status = 0;
+    if (g.honda.active) {
+        /* A Honda retry must not erase an incomplete or late ECU reply. */
+        if (uart_receive(0) || g.asm_len || g.rx_invalid || g.pending_status)
+            return BUS_ERR_RX_PENDING;
+    } else {
+        rx_discard();
+        g.pending_status = 0;
+    }
     kline_tx_t tx = {
         .data = buf,
         .len = len,
@@ -1125,6 +1169,10 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
     g.tx = &tx;
 
     for (size_t i = 0; i < len; i++) {
+        if (g.honda.active && !honda_current()) {
+            rc = BUS_ERR_CANCELLED;
+            break;
+        }
         rc = tx_collect_echo(&tx, 0);
         if (rc)
             break;
@@ -1683,6 +1731,312 @@ static bool wait_frame(int64_t deadline_us, kline_frame_t *out) {
     return rx_service(deadline_us, out, false) == 1;
 }
 
+/* Honda mode0 runs on this worker so maintenance cannot overlap a read. */
+static bool honda_filtered(const kline_frame_t *frame) {
+    return g.honda.filter && !(frame->status & ~BUS_RX_BAD_CHECKSUM) &&
+           !g.pending_status && frame->len == g.honda.template_len &&
+           !memcmp(frame->data, g.honda.template, frame->len);
+}
+
+static bool honda_idle(unsigned ms) {
+    int64_t until = now_us() + (int64_t)ms * 1000;
+    while (honda_current()) {
+        kline_frame_t frame;
+        int64_t step = now_us() + 10000;
+        if (step > until)
+            step = until;
+        if (wait_frame(step, &frame) && !honda_filtered(&frame))
+            return false;
+        if (g.pending_status)
+            return false;
+        if (now_us() >= until)
+            return !g.asm_len;
+    }
+    return false;
+}
+
+static honda_transfer_t honda_raw(const uint8_t *request, size_t length,
+                                  uint8_t *reply, size_t *received, bool wake) {
+    *received = 0;
+    if (!honda_current() || !length || length > KLINE_MAX_MSG ||
+        uxQueueMessagesWaiting(g.rx_q) || g.pending_status ||
+        (wake && g.asm_len))
+        return HONDA_ERROR;
+    uint32_t sequence = bus_rx_sequence(&g.rx_epoch);
+    bus_tx_control_t control;
+    bus_tx_prepare(&control, sequence);
+    control.check_rx = true;
+    g.active_control = &control;
+    int transmitted = tx_once(request, length, !wake, BUS_TX_NO_CHECKSUM);
+    g.active_control = NULL;
+    if (transmitted || !honda_current() ||
+        bus_rx_sequence(&g.rx_epoch) != sequence)
+        return HONDA_ERROR;
+    g.stats.tx_msgs++;
+    int64_t end = g.tx_end_us, until = end + 250000;
+    bool bad_checksum = false;
+    while (honda_current()) {
+        kline_frame_t frame;
+        int64_t step = now_us() + 10000;
+        if (step > until)
+            step = until;
+        if (wait_frame(step, &frame)) {
+            if (honda_filtered(&frame))
+                continue;
+            if (*received || bad_checksum ||
+                (frame.status & ~BUS_RX_BAD_CHECKSUM) || g.pending_status ||
+                frame.start_us <= end || frame.end_us >= end + 250000 ||
+                frame.len < 3 ||
+                (frame.len == length && !memcmp(frame.data, request, length)))
+                return HONDA_ERROR;
+            bad_checksum = !honda_checksum_ok(frame.data, frame.len);
+            if (!bad_checksum) {
+                memcpy(reply, frame.data, frame.len);
+                *received = frame.len;
+            }
+            g.tx_answered = true;
+        }
+        if (g.pending_status)
+            return HONDA_ERROR;
+        if (now_us() >= until) {
+            if (*received)
+                return g.asm_len ? HONDA_ERROR : HONDA_REPLY;
+            /* Serial silence is only a miss after the full quiet window. */
+            if (until == end + 250000) {
+                until = end + 650000;
+                continue;
+            }
+            return g.asm_len ? HONDA_ERROR : HONDA_MISS;
+        }
+    }
+    return HONDA_ERROR;
+}
+
+static bool honda_suspend(bool delay) {
+    bool periodic = g.honda.periodic;
+    g.honda.periodic = false;
+    if (periodic && delay && !honda_idle(250))
+        return false;
+    g.honda.filter = false;
+    return honda_current();
+}
+
+static honda_transfer_t honda_raw_retry(const uint8_t *request, size_t length,
+                                        uint8_t *reply, size_t *received,
+                                        unsigned sends) {
+    honda_transfer_t status = HONDA_MISS;
+    for (unsigned i = 0; i < sends && status == HONDA_MISS; ++i)
+        status = honda_raw(request, length, reply, received, false);
+    return status;
+}
+
+static honda_transfer_t honda_arm(void) {
+    if (g.honda.periodic)
+        return HONDA_REPLY;
+    if (!g.honda.template_len) {
+        honda_transfer_t status =
+            honda_raw_retry(g.honda.request, g.honda.request_len,
+                            g.honda.template, &g.honda.template_len, 3);
+        if (status != HONDA_REPLY)
+            return status;
+    }
+    g.honda.filter = true;
+    g.honda.periodic = true;
+    g.honda.periodic_at = now_us() + 3000000;
+    return HONDA_REPLY;
+}
+
+static void honda_definition(honda_profile_t profile) {
+    static const uint8_t requests[][7] = {
+        [HONDA_FI] = {0x20, 5, 0x78, 1, 0x62},
+        [HONDA_PFI] = {0x25, 7, 0x72, 0, 0, 5, 0x5d},
+        [HONDA_DIE] = {0x25, 6, 0x80, 0x4b, 1, 9},
+        [HONDA_PDI] = {0x25, 7, 0x8a, 0, 0, 1, 0x49},
+    };
+    g.honda.profile = profile;
+    g.honda.template_len = 0;
+    g.honda.request_len = requests[profile][1];
+    memcpy(g.honda.request, requests[profile], g.honda.request_len);
+}
+
+static bool honda_periodic(void) {
+    if (!g.honda.periodic || now_us() < g.honda.periodic_at)
+        return true;
+    if (!honda_current() ||
+        tx_once(g.honda.request, g.honda.request_len, true, BUS_TX_NO_CHECKSUM))
+        return false;
+    g.stats.tx_msgs++;
+    g.stats.periodic_sent++;
+    g.honda.periodic_at = now_us() + 3000000;
+    return true;
+}
+
+static honda_transfer_t honda_read_packet(kline_honda_call_t *call) {
+    honda_transfer_t status = HONDA_MISS;
+    bool suspended = false;
+    for (unsigned send = 0; send < call->sends; ++send) {
+        if (!honda_periodic())
+            return HONDA_ERROR;
+        if (g.honda.periodic &&
+            (send == 2 ||
+             (call->length >= g.honda.request_len &&
+              !memcmp(call->request, g.honda.request, g.honda.request_len)))) {
+            if (!honda_suspend(send == 2))
+                return HONDA_ERROR;
+            suspended = true;
+        }
+        status = honda_raw(call->request, call->length, call->reply,
+                           &call->received, false);
+        if (status != HONDA_MISS)
+            break;
+    }
+    if (status != HONDA_ERROR && suspended) {
+        honda_transfer_t armed = honda_arm();
+        if (armed == HONDA_ERROR)
+            return armed;
+    }
+    return status;
+}
+
+static honda_transfer_t honda_recover(void) {
+    uint8_t reply[KLINE_MAX_MSG];
+    size_t length;
+    honda_transfer_t status =
+        honda_raw_retry(honda_query, sizeof(honda_query), reply, &length, 3);
+    if (status != HONDA_REPLY)
+        return status;
+    if (kline_checksum(reply, length - 1) != reply[length - 1])
+        return HONDA_MISS;
+    status =
+        honda_raw_retry(honda_return, sizeof(honda_return), reply, &length, 3);
+    if (status != HONDA_REPLY)
+        return status;
+    if (kline_checksum(reply, length - 1) != reply[length - 1])
+        return HONDA_MISS;
+    return honda_idle(150) ? HONDA_REPLY : HONDA_ERROR;
+}
+
+static honda_transfer_t honda_start(kline_honda_call_t *call) {
+    if (g.honda.physical_started) {
+        honda_transfer_t status = honda_arm();
+        if (status == HONDA_REPLY)
+            g.honda.script_started = true;
+        return status;
+    }
+    g.honda.configured_stop = call->slot != 0;
+    if (!g.honda.request_len || g.honda.profile != call->profile) {
+        if (!honda_suspend(true))
+            return HONDA_ERROR;
+        honda_definition(call->profile);
+    }
+    const uint8_t *wake = honda_wakes[call->slot];
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (!honda_idle(300))
+            return HONDA_ERROR;
+        tx_pin_to_gpio();
+        int64_t t0 = now_us();
+        init_set_level(false);
+        delay_until_us(t0 + 25000);
+        init_set_level(true);
+        delay_until_us(t0 + 50000);
+        tx_pin_to_uart();
+        /* Drain the pulse's break/framing events before the raw TX guard.
+         * Receive loss is a fault even when it coincides with our pulse. */
+        uart_events();
+        uint16_t pending = g.pending_status & ~BUS_RX_BREAK;
+        rx_discard();
+        g.pending_status = pending;
+        honda_transfer_t status =
+            honda_raw(wake, wake[1], call->reply, &call->received, true);
+        if (status == HONDA_REPLY) {
+            uint8_t sum = 0;
+            for (size_t i = 0; i < call->received; ++i)
+                sum += call->reply[i];
+            if (sum)
+                status = HONDA_MISS;
+        }
+        if (status == HONDA_MISS && call->slot <= 1)
+            status = honda_recover();
+        if (status == HONDA_ERROR)
+            return status;
+        if (status == HONDA_REPLY) {
+            g.honda.physical_started = true;
+            status = honda_arm();
+            if (status == HONDA_REPLY)
+                g.honda.script_started = true;
+            return status;
+        }
+    }
+    return HONDA_MISS;
+}
+
+static honda_transfer_t honda_stop_session(honda_stop_t stop) {
+    if (stop == HONDA_STOP_COMMS && !honda_suspend(true))
+        return HONDA_ERROR;
+    honda_transfer_t status = HONDA_REPLY;
+    if (stop == HONDA_STOP_METHOD5 ||
+        (g.honda.script_started && g.honda.configured_stop)) {
+        uint8_t reply[KLINE_MAX_MSG];
+        size_t length;
+        status = honda_raw_retry(honda_stop, sizeof(honda_stop), reply, &length,
+                                 stop == HONDA_STOP_METHOD5 ? 1 : 3);
+        if (status == HONDA_ERROR)
+            return status;
+    }
+    if (stop == HONDA_STOP_METHOD5)
+        g.honda.physical_started = false;
+    else if (status == HONDA_REPLY)
+        g.honda.script_started = false;
+    return HONDA_REPLY;
+}
+
+static int honda_operation(void) {
+    kline_honda_call_t *call = &g.honda_call;
+    if (!g.honda.active) {
+        if (call->operation != KLINE_HONDA_START)
+            return BUS_ERR_BAD_ARG;
+        g.honda.active = true;
+        g.honda.generation = call->generation;
+        g.honda.current = call->current;
+    }
+    if (!honda_current() || g.honda.generation != call->generation ||
+        g.honda.current != call->current)
+        return BUS_ERR_CANCELLED;
+    honda_transfer_t status;
+    switch (call->operation) {
+    case KLINE_HONDA_START:
+        status = honda_start(call);
+        break;
+    case KLINE_HONDA_READ:
+        status = honda_read_packet(call);
+        break;
+    case KLINE_HONDA_SELECT: {
+        if (g.honda.profile == call->profile) {
+            status = HONDA_REPLY;
+            break;
+        }
+        bool active = g.honda.periodic;
+        if (!honda_suspend(active))
+            return BUS_ERR_INIT;
+        honda_definition(call->profile);
+        status = active ? honda_arm() : HONDA_REPLY;
+        break;
+    }
+    case KLINE_HONDA_STOP:
+        status = honda_stop_session(call->stop);
+        break;
+    case KLINE_HONDA_DELAY:
+        status = honda_idle(call->delay_ms) ? HONDA_REPLY : HONDA_ERROR;
+        break;
+    default:
+        return BUS_ERR_BAD_ARG;
+    }
+    call->result = status;
+    if (status == HONDA_ERROR)
+        g.honda.fault = true;
+    return status == HONDA_ERROR ? BUS_ERR_INIT : 0;
+}
+
 static void kline_task(void *arg) {
     (void)arg;
 
@@ -1698,11 +2052,17 @@ static void kline_task(void *arg) {
             return;
         }
 
-        if (periodic_due(now_us())) {
+        if (g.honda.active && !honda_periodic()) {
+            g.honda.fault = true;
+            g.honda.periodic = false;
+        }
+        if (!g.honda.active && periodic_due(now_us())) {
             send_periodic();
         }
 
         deadline = now_us() + 200000;
+        if (g.honda.periodic && g.honda.periodic_at < deadline)
+            deadline = g.honda.periodic_at;
         if (!command_blocked() && g.cfg.periodic_ms && g.cfg.periodic_len) {
             int64_t at = g.last_bus_us + (int64_t)g.cfg.periodic_ms * 1000;
             if (at < deadline) {
@@ -1713,7 +2073,12 @@ static void kline_task(void *arg) {
         r = rx_service(deadline, &f, true);
 
         if (r == 1) {
-            publish(&f);
+            if (g.honda.active) {
+                if (!honda_filtered(&f))
+                    g.honda.fault = true;
+            } else {
+                publish(&f);
+            }
             continue;
         }
         if (r == 0) {
@@ -1735,6 +2100,9 @@ static void kline_task(void *arg) {
             break;
         case CMD_STOP_COMM:
             g.result = do_stop_comm();
+            break;
+        case CMD_HONDA:
+            g.result = honda_operation();
             break;
         }
 
@@ -1901,6 +2269,7 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     g.tx_answered = true;
     memset(&g.rx_epoch, 0, sizeof(g.rx_epoch));
     g.req_control = g.active_control = NULL;
+    memset(&g.honda, 0, sizeof(g.honda));
     memset(&g.link, 0, sizeof(g.link));
     memset(&g.keys, 0, sizeof(g.keys));
 
@@ -1961,14 +2330,13 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     xSemaphoreGive(g.api_lock);
     return ESP_OK;
 
-fail:
-    {
-        esp_err_t cleanup = kline_release();
-        if (cleanup != ESP_OK) {
-            ESP_LOGE(TAG, "startup cleanup incomplete: %s",
-                     esp_err_to_name(cleanup));
-        }
+fail: {
+    esp_err_t cleanup = kline_release();
+    if (cleanup != ESP_OK) {
+        ESP_LOGE(TAG, "startup cleanup incomplete: %s",
+                 esp_err_to_name(cleanup));
     }
+}
     xSemaphoreGive(g.api_lock);
     return err;
 }
@@ -2274,6 +2642,59 @@ static int kline_get_param(bus_param_t p, uint32_t *out) {
     return rc;
 }
 
+static int honda_ioctl(const kline_honda_call_t *call,
+                       kline_honda_call_t *out) {
+    int rc;
+    if (!call || !out || !call->current || !call->poll ||
+        call->slot >= HONDA_WAKE_COUNT || (unsigned)call->profile > HONDA_PDI ||
+        (unsigned)call->operation > KLINE_HONDA_DELAY ||
+        (call->operation == KLINE_HONDA_STOP &&
+         (unsigned)call->stop > HONDA_STOP_METHOD5) ||
+        (call->operation == KLINE_HONDA_READ &&
+         (!call->length || call->length > KLINE_MAX_MSG || !call->sends ||
+          call->sends > 3)))
+        return BUS_ERR_BAD_ARG;
+    xSemaphoreTake(g.api_lock, portMAX_DELAY);
+    /* A waiter must not replace storage still in use by a timed-out worker. */
+    if (!g.started || command_blocked()) {
+        xSemaphoreGive(g.api_lock);
+        return BUS_ERR_NOT_READY;
+    }
+    if (g.cfg.frame_mode != BUS_KLINE_FRAME_ISO9141 || g.cfg.checksum_rx ||
+        g.cfg.checksum_tx || g.cfg.periodic_ms) {
+        xSemaphoreGive(g.api_lock);
+        return BUS_ERR_BAD_ARG;
+    }
+    g.honda_call = *call;
+    g.honda_call.poll = NULL;
+    g.honda_call.ctx = NULL;
+    g.honda_call.received = 0;
+    g.honda_call.result = HONDA_ERROR;
+    kline_cmd_t command = CMD_HONDA;
+    rc = BUS_ERR_NOT_READY;
+    if (!command_blocked() && xQueueSend(g.cmd_q, &command, 0) == pdTRUE) {
+        /* The worker retains only the permanent generation callback. */
+        int64_t until = now_us() + 30000000;
+        for (;;) {
+            if (!call->current(call->generation) || !call->poll(call->ctx))
+                __atomic_store_n(&g.honda.cancelled, true, __ATOMIC_RELEASE);
+            if (xSemaphoreTake(g.cmd_done, pdMS_TO_TICKS(10)) == pdTRUE) {
+                rc = g.result;
+                *out = g.honda_call;
+                break;
+            }
+            if (now_us() >= until) {
+                __atomic_store_n(&g.honda.cancelled, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&g.command_timed_out, true, __ATOMIC_RELEASE);
+                rc = BUS_ERR_TIMEOUT;
+                break;
+            }
+        }
+    }
+    xSemaphoreGive(g.api_lock);
+    return rc;
+}
+
 static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
     int rc;
 
@@ -2289,6 +2710,8 @@ static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
     }
 
     switch (id) {
+    case BUS_IOCTL_KLINE_HONDA:
+        return honda_ioctl(in, out);
     case BUS_IOCTL_FIVE_BAUD_INIT:
     case BUS_IOCTL_FAST_INIT: {
         bus_init_t io;

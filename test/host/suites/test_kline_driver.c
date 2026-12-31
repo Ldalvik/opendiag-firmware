@@ -16,6 +16,8 @@ static struct {
 } edges[64];
 static unsigned edge_count;
 static bool capture_edges;
+static int pulse_uart_event;
+static bool pulse_was_low;
 static uint8_t uart_rx_data[KLINE_RX_RINGBUF];
 static size_t uart_rx_len;
 static void (*uart_write_hook)(void);
@@ -39,6 +41,15 @@ static bool uart_omit_data_events;
 static void (*uart_read_hook)(TickType_t wait);
 
 esp_err_t gpio_set_level(gpio_num_t pin, uint32_t value) {
+    if (pin == PIN_KLINE_TX && pulse_uart_event) {
+        if (!value) {
+            pulse_was_low = true;
+        } else if (pulse_was_low) {
+            uart_event_t event = {.type = pulse_uart_event};
+            TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueSend(uart_queue, &event, 0));
+            pulse_was_low = false;
+        }
+    }
     if (pin == PIN_KLINE_nSILENT)
         silent = value;
     if (pin == PIN_LS_OBD_15) {
@@ -170,6 +181,8 @@ void td_setup(void) {
     fake_clock_reset();
     edge_count = 0;
     capture_edges = false;
+    pulse_uart_event = 0;
+    pulse_was_low = false;
     uart_rx_len = 0;
     uart_write_hook = NULL;
     init_test_echo = init_test_corrupt_echo = false;
@@ -562,6 +575,248 @@ static bus_init_t raw_init(bool checksum, const uint8_t *reply,
         init.msg_len--;
     init_test_request_len = 6;
     return init;
+}
+
+static const uint8_t honda_test_request[] = {0x20, 5, 0x78, 5, 0x5e};
+static bool honda_test_live;
+static bool honda_test_current(uint32_t generation) {
+    return honda_test_live && generation == 7;
+}
+
+static void honda_raw_test(const uint8_t *reply, size_t length) {
+    raw_init(false, reply, length);
+    init_test_request_len = sizeof(honda_test_request);
+    uart_batch_delay_us = 1000;
+    honda_test_live = true;
+    g.honda.active = true;
+    g.honda.current = honda_test_current;
+    g.honda.generation = 7;
+}
+
+TEST(honda_raw_accepts_the_additive_received_checksum) {
+    const uint8_t reply[] = {5, 4, 1, 10};
+    honda_raw_test(reply, sizeof(reply));
+    uint8_t received[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_REPLY, honda_raw(honda_test_request,
+                                                 sizeof(honda_test_request),
+                                                 received, &length, false));
+    TEST_ASSERT_EQUAL_INT(sizeof(reply), length);
+    TEST_ASSERT_EQUAL_MEM(reply, received, length);
+}
+
+TEST(honda_raw_accepts_the_negative_received_checksum) {
+    const uint8_t reply[] = {5, 4, 1, 0xf6};
+    honda_raw_test(reply, sizeof(reply));
+    uint8_t received[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_REPLY, honda_raw(honda_test_request,
+                                                 sizeof(honda_test_request),
+                                                 received, &length, false));
+    TEST_ASSERT_EQUAL_INT(sizeof(reply), length);
+    TEST_ASSERT_EQUAL_MEM(reply, received, length);
+}
+
+TEST(honda_silence_requires_the_complete_quiet_window) {
+    honda_raw_test(NULL, 0);
+    uint8_t reply[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_MISS, honda_raw(honda_test_request,
+                                                sizeof(honda_test_request),
+                                                reply, &length, false));
+    TEST_ASSERT_EQUAL_INT(0, length);
+    TEST_ASSERT_TRUE(now_us() - g.tx_end_us >= 650000);
+}
+
+TEST(honda_short_reply_is_a_fault_and_never_a_start_miss) {
+    const uint8_t reply[] = {5, 4};
+    honda_raw_test(reply, sizeof(reply));
+    uint8_t received[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_ERROR, honda_raw(honda_test_request,
+                                                 sizeof(honda_test_request),
+                                                 received, &length, false));
+}
+
+TEST(honda_queued_traffic_prevents_transmission) {
+    honda_raw_test(NULL, 0);
+    kline_frame_t frame = {.len = 3};
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueSend(g.rx_q, &frame, 0));
+    uint8_t reply[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_ERROR, honda_raw(honda_test_request,
+                                                 sizeof(honda_test_request),
+                                                 reply, &length, false));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static void disconnect_honda_during_tx(void) {
+    if (uart_tx_count == 2)
+        honda_test_live = false;
+}
+
+TEST(honda_disconnect_stops_the_remaining_request_bytes) {
+    honda_raw_test(NULL, 0);
+    uart_write_hook = disconnect_honda_during_tx;
+    uint8_t reply[KLINE_MAX_MSG];
+    size_t length;
+    TEST_ASSERT_EQUAL_INT(HONDA_ERROR, honda_raw(honda_test_request,
+                                                 sizeof(honda_test_request),
+                                                 reply, &length, false));
+    TEST_ASSERT_EQUAL_INT(2, uart_tx_count);
+}
+
+TEST(honda_retained_start_does_not_send_another_wake) {
+    honda_raw_test(NULL, 0);
+    honda_definition(HONDA_FI);
+    g.honda.physical_started = true;
+    g.honda.template_len = 4;
+    kline_honda_call_t call = {.slot = 1, .profile = HONDA_PDI};
+    capture_edges = true;
+    TEST_ASSERT_EQUAL_INT(HONDA_REPLY, honda_start(&call));
+    TEST_ASSERT_TRUE(g.honda.script_started);
+    TEST_ASSERT_TRUE(g.honda.periodic);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+    TEST_ASSERT_EQUAL_INT(0, edge_count);
+}
+
+static void honda_start_after_pulse_event(int event) {
+    const uint8_t reply[] = {5, 4, 1, 0xf6};
+    honda_raw_test(reply, sizeof(reply));
+    pulse_uart_event = event;
+    kline_honda_call_t call = {.slot = HONDA_WAKE_FI, .profile = HONDA_FI};
+    /* The wake succeeds. The unscripted maintenance read then misses. */
+    TEST_ASSERT_EQUAL_INT(HONDA_MISS, honda_start(&call));
+    TEST_ASSERT_TRUE(g.honda.physical_started);
+    TEST_ASSERT_TRUE(uart_tx_count >= honda_wakes[HONDA_WAKE_FI][1]);
+    TEST_ASSERT_EQUAL_MEM(honda_wakes[HONDA_WAKE_FI], init_test_sent,
+                          honda_wakes[HONDA_WAKE_FI][1]);
+    TEST_ASSERT_EQUAL_INT(0, g.pending_status);
+}
+
+TEST(honda_start_consumes_its_own_uart_break_before_wake_tx) {
+    honda_start_after_pulse_event(UART_BREAK);
+    TEST_ASSERT_EQUAL_INT(1, g.stats.rx_break);
+}
+
+TEST(honda_start_consumes_its_own_framing_event_before_wake_tx) {
+    honda_start_after_pulse_event(UART_FRAME_ERR);
+    TEST_ASSERT_EQUAL_INT(1, g.stats.rx_frame_err);
+}
+
+TEST(honda_start_does_not_clear_uart_loss_during_the_pulse) {
+    honda_raw_test(NULL, 0);
+    pulse_uart_event = UART_BUFFER_FULL;
+    kline_honda_call_t call = {.slot = HONDA_WAKE_FI, .profile = HONDA_FI};
+    TEST_ASSERT_EQUAL_INT(HONDA_ERROR, honda_start(&call));
+    TEST_ASSERT_FALSE(g.honda.physical_started);
+    TEST_ASSERT_TRUE(g.pending_status & BUS_RX_BUFFER_OVERFLOW);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+TEST(honda_maintenance_replies_are_filtered_during_the_next_tx_wait) {
+    const uint8_t template[] = {5, 4, 1, 10};
+    honda_raw_test(NULL, 0);
+    memcpy(g.honda.template, template, sizeof(template));
+    g.honda.template_len = sizeof(template);
+    g.honda.filter = true;
+    stage_uart_reply(template, sizeof(template));
+    TEST_ASSERT_EQUAL_INT(0, wait_before_tx(false));
+    TEST_ASSERT_EQUAL_INT(0, bus_rx_sequence(&g.rx_epoch));
+    TEST_ASSERT_EQUAL_INT(0, uxQueueMessagesWaiting(g.rx_q));
+}
+
+TEST(honda_unfiltered_traffic_stops_the_next_tx_wait) {
+    const uint8_t reply[] = {5, 4, 1, 10};
+    honda_raw_test(NULL, 0);
+    stage_uart_reply(reply, sizeof(reply));
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, wait_before_tx(false));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+TEST(honda_fi_close_removes_maintenance_without_an_extra_stop_packet) {
+    honda_raw_test(NULL, 0);
+    g.honda.periodic = g.honda.filter = true;
+    g.honda.script_started = true;
+    g.honda.configured_stop = false;
+    TEST_ASSERT_EQUAL_INT(HONDA_REPLY, honda_stop_session(HONDA_STOP_COMMS));
+    TEST_ASSERT_FALSE(g.honda.periodic);
+    TEST_ASSERT_FALSE(g.honda.filter);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static bool honda_owner_poll(void *ctx) {
+    TEST_ASSERT_NOT_NULL(ctx);
+    return honda_test_live;
+}
+
+static void timeout_before_honda_lock(SemaphoreHandle_t semaphore) {
+    if (semaphore == g.api_lock) {
+        driver_semaphore_take_hook = NULL;
+        __atomic_store_n(&g.command_timed_out, true, __ATOMIC_RELEASE);
+    }
+}
+
+TEST(honda_ioctl_rechecks_admission_before_replacing_worker_storage) {
+    honda_raw_test(NULL, 0);
+    kline_honda_call_t call = {.operation = KLINE_HONDA_START,
+                               .current = honda_test_current,
+                               .generation = 7,
+                               .poll = honda_owner_poll,
+                               .ctx = &call};
+    memset(&g.honda_call, 0xa5, sizeof(g.honda_call));
+    kline_honda_call_t previous = g.honda_call;
+    driver_semaphore_take_hook = timeout_before_honda_lock;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_NOT_READY,
+                          kline_ioctl(BUS_IOCTL_KLINE_HONDA, &call, &call));
+    TEST_ASSERT_EQUAL_MEM(&previous, &g.honda_call, sizeof(previous));
+    TEST_ASSERT_EQUAL_INT(0, uxQueueMessagesWaiting(g.cmd_q));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static void reconfigure_before_honda_lock(SemaphoreHandle_t semaphore) {
+    if (semaphore == g.api_lock) {
+        driver_semaphore_take_hook = NULL;
+        g.cfg.checksum_tx = true;
+    }
+}
+
+TEST(honda_ioctl_checks_configuration_under_the_api_lock) {
+    honda_raw_test(NULL, 0);
+    kline_honda_call_t call = {.operation = KLINE_HONDA_START,
+                               .current = honda_test_current,
+                               .generation = 7,
+                               .poll = honda_owner_poll,
+                               .ctx = &call};
+    kline_honda_call_t previous = g.honda_call;
+    driver_semaphore_take_hook = reconfigure_before_honda_lock;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_BAD_ARG,
+                          kline_ioctl(BUS_IOCTL_KLINE_HONDA, &call, &call));
+    TEST_ASSERT_EQUAL_MEM(&previous, &g.honda_call, sizeof(previous));
+    TEST_ASSERT_EQUAL_INT(0, uxQueueMessagesWaiting(g.cmd_q));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+TEST(honda_ioctl_timeout_does_not_retain_borrowed_owner_context) {
+    honda_raw_test(NULL, 0);
+    kline_honda_call_t call = {.operation = KLINE_HONDA_START,
+                               .current = honda_test_current,
+                               .generation = 7,
+                               .poll = honda_owner_poll,
+                               .ctx = &call};
+    driver_exit_on_wait = false;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_TIMEOUT,
+                          kline_ioctl(BUS_IOCTL_KLINE_HONDA, &call, &call));
+    TEST_ASSERT_NULL(g.honda_call.poll);
+    TEST_ASSERT_NULL(g.honda_call.ctx);
+    TEST_ASSERT_TRUE(g.honda.cancelled);
+    TEST_ASSERT_TRUE(g.command_timed_out);
+    kline_honda_call_t previous = g.honda_call;
+    call.operation = KLINE_HONDA_DELAY;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_NOT_READY,
+                          kline_ioctl(BUS_IOCTL_KLINE_HONDA, &call, &call));
+    TEST_ASSERT_EQUAL_MEM(&previous, &g.honda_call, sizeof(previous));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
 }
 
 TEST(fast_init_iso9141_returns_raw_bytes_and_honors_hds_timing) {

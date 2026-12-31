@@ -29,6 +29,7 @@
 #include "utility.h"
 #include "vif.h"
 #include "vif_ctrl.h"
+#include "vin_command.h"
 
 #define TAG "SHELL"
 
@@ -1802,6 +1803,7 @@ const shell_command_t commands[] = {
      "Write calibration constants. Usage: calset <field> <value>|all <value> "
      "..."},
 #if OPENDIAG_HAS_KLINE
+    {"vin", vin_command, "Read VIN. Usage: vin [show]"},
     {"kline", kline_command,
      "K-Line. Usage: kline <hex>|stop|stats|clear|link|close|cfg [<name> "
      "<value>]"

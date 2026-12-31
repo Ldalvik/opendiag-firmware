@@ -15,5 +15,6 @@ BaseType_t xQueueSendFromISR(QueueHandle_t q, const void *item,
                              BaseType_t *woken);
 BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t wait);
 UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q);
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q);
 BaseType_t xQueueReset(QueueHandle_t q);
 void vQueueDelete(QueueHandle_t q);

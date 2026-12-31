@@ -18,6 +18,7 @@ The documentation is at **[maximus64.github.io/opendiag-firmware](https://maximu
 
 *   **ELM327 Compatible:** Provides an AT command set over USB and BLE, ensuring drop-in compatibility with existing ELM327-supported OBD-II software.
 *   **Comprehensive OBD-II Physical Layers:** Supports CAN (ISO 15765-4), K-Line (ISO 9141-2), J1850 PWM, and J1850 VPW.
+*   **VIN Discovery:** Reads the vehicle identification number (VIN) from supported vehicles.
 *   **SLCAN (LAWICEL) Protocol Support:** Provides raw, packet-level access to the CAN bus over a standard serial interface. This bypasses the ELM327 abstraction, allowing for advanced reverse engineering, custom UDS queries, and direct ECU flashing. Either link can be switched to it without disturbing a programming voltage already raised under ELM327.
 *   **Advanced Pin Control:** Features programmable high-side and low-side drivers on the OBD connector pins, paired with a software-adjustable boost converter for manufacturer-specific wake-up and programming voltages.
 

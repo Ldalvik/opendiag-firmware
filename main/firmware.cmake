@@ -20,4 +20,5 @@ set(OPENDIAG_FW_DIRS
     hw
     shell
     util
+    vin
 )

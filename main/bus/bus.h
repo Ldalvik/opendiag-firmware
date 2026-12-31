@@ -298,6 +298,9 @@ typedef enum {
      * a protocol variant.
      */
     BUS_IOCTL_ASSUME_LINK,
+
+    /* Private Honda K-Line identification operation. See kline_honda.h. */
+    BUS_IOCTL_KLINE_HONDA,
 } bus_ioctl_t;
 
 /** Longest message a periodic transmission may carry. The ELM327's AT WM

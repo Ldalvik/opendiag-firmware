@@ -17,3 +17,6 @@ extern int driver_queue_set_waits;
  * restored by driver_rtos_reset()) the stub returns 0 after advancing the
  * fake clock by the wait, as a timed-out wait would. */
 extern uint32_t (*driver_notify_take_hook)(void);
+
+/* Schedule a lifecycle change just before a waiter acquires a semaphore. */
+extern void (*driver_semaphore_take_hook)(SemaphoreHandle_t semaphore);

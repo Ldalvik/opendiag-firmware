@@ -1,6 +1,10 @@
 include(${CMAKE_CURRENT_LIST_DIR}/firmware.cmake)
 
 idf_component_register(SRCS main.c
+                            vin/vin.c
+                            vin/vin_read.c
+                            vin/honda_vin.c
+                            vin/honda_kline.c
                             transport/usb_cdc.c
                             transport/ble_uart.c
                             transport/comm_iface.c
@@ -31,6 +35,7 @@ idf_component_register(SRCS main.c
                             hw/button.c
                             hw/ws2812_led.c
                             shell/shell.c
+                            shell/vin_command.c
                             util/utility.c
                             util/timer.c
                        PRIV_REQUIRES

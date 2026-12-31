@@ -22,6 +22,7 @@
 #define USB_CDC_INTERFACE_NUM 2
 
 static volatile bool line_status[USB_CDC_INTERFACE_NUM];
+static uint32_t line_generation[USB_CDC_INTERFACE_NUM];
 static usb_cdc_rx_cb_t rx_callback[USB_CDC_INTERFACE_NUM];
 static usb_cdc_line_cb_t line_callback;
 
@@ -146,6 +147,7 @@ static void tinyusb_cdc_line_state_cb(int itf, cdcacm_event_t *event) {
         ESP_LOGI(TAG, "Serial terminal disconnected on CDC interface %d", itf);
     }
 
+    __atomic_add_fetch(&line_generation[itf], 1, __ATOMIC_RELEASE);
     line_status[itf] = open;
 
     if (line_callback) {
@@ -201,6 +203,11 @@ bool usb_cdc_get_line_status(int itf) {
     return line_status[itf];
 }
 
+uint32_t usb_cdc_line_generation(int itf) {
+    assert(itf < USB_CDC_INTERFACE_NUM);
+    return __atomic_load_n(&line_generation[itf], __ATOMIC_ACQUIRE);
+}
+
 void usb_cdc_setup(void) {
     ESP_LOGI(TAG, "USB initialization");
 
@@ -247,6 +254,10 @@ void usb_cdc_setup(void) {
 }
 
 void usb_cdc_teardown(void) {
+    for (int itf = 0; itf < USB_CDC_INTERFACE_NUM; ++itf) {
+        __atomic_add_fetch(&line_generation[itf], 1, __ATOMIC_RELEASE);
+        line_status[itf] = false;
+    }
     ESP_LOGI(TAG, "USB teardown...");
     tinyusb_driver_uninstall();
 

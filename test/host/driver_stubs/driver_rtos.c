@@ -23,6 +23,7 @@ bool driver_fail_task, driver_exit_on_wait;
 int driver_set_joins, driver_fail_set_join;
 int driver_task_starts, driver_task_exits, driver_notifications;
 uint32_t (*driver_notify_take_hook)(void);
+void (*driver_semaphore_take_hook)(SemaphoreHandle_t semaphore);
 
 void driver_rtos_reset(void) {
     driver_queue_set_waits = 0;
@@ -38,6 +39,7 @@ void driver_rtos_reset(void) {
     driver_task_starts = driver_task_exits = driver_notifications = 0;
     driver_fail_task = driver_exit_on_wait = false;
     driver_notify_take_hook = NULL;
+    driver_semaphore_take_hook = NULL;
     worker = NULL;
 }
 
@@ -63,6 +65,9 @@ void vQueueDelete(QueueHandle_t q) {
     free(q->data);
     q->data = NULL;
     driver_live_objects--;
+}
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) {
+    return uxQueueMessagesWaitingFromISR(q);
 }
 UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q) {
     TEST_ASSERT_FALSE(q->deleted);
@@ -151,6 +156,8 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t wait) {
     struct driver_queue *q = sem;
     TEST_ASSERT_NOT_NULL(q);
     TEST_ASSERT_FALSE(q->deleted);
+    if (driver_semaphore_take_hook)
+        driver_semaphore_take_hook(sem);
     if (!q->count && wait && driver_exit_on_wait && worker_alive && !q->mutex) {
         driver_run_worker();
     }

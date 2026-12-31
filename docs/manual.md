@@ -523,6 +523,8 @@ for the list of commands.
 | `trace j2534 on` / `trace j2534 off` | Copy the J2534 lines to this console: each request answered (with its wire sequence), each message queued, received, echoed or sent (with its channel and handle), each held read answered or timed out, and every CAN frame received (`bus rx`) or transmitted (`bus tx`), with its identifier, 3 digits for a standard frame and 8 for an extended one. A transmit that failed is `bus tx failed`. Warnings print whether or not it is on: a frame dropped for a bad CRC, header or unknown length, a receive ring overflow (once for each report to the host, with the number of messages dropped), frames lost by the bus driver before they reached the ring (once for each report to the host), a partial frame or request discarded after 2 s without input, and a request that does not decode. Same rules as `trace elm327` |
 | `elmtrace on` / `elmtrace off` | Deprecated: the same switch as `trace elm327`. Still accepted, and prints a notice each time it is used |
 | `ctrl <command>` | Run a [control command](#control-commands) |
+| `vin` | Automatically read the VIN from supported Honda K-Line systems and show its model and year codes |
+| `vin show` | Read and display the full VIN |
 | `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven. Only one CAN at a time. A reset goes back to `obd` |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
 | `ble pair` | Open the Bluetooth pairing window |
@@ -565,8 +567,9 @@ What the data link holds is released automatically:
 - on **`RESET`**, the [control command](#control-commands)
 - on **`AT Z`** in ELM327 mode, or when the J2534 application closes the device
 
-What the **debug shell** holds stays on until you release it there with `pinoff` (or `hsset <pin>
-0` / `lsset <pin> 0`), or until you power-cycle the adapter.
+Pins raised from the **debug shell** stay on until you release them there with `pinoff` (or
+`hsset <pin> 0` / `lsset <pin> 0`), or until you power-cycle the adapter. A `vin` read releases its
+own K-Line session when it finishes or is cancelled.
 
 If the LED is pulsing amber and you don't know why, type `vif` in the shell to see who holds the
 pin.
