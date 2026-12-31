@@ -789,6 +789,14 @@ static bool vif_owner_service(vif_owner_t owner) {
 
 bool vif_shell_service(void) { return vif_owner_service(VIF_OWNER_SHELL); }
 
+bool vif_shell_abort_pending(void) {
+    LOCK();
+    bool pending =
+        g.recover_req[VIF_OWNER_SHELL] || g.release_req[VIF_OWNER_SHELL];
+    UNLOCK();
+    return pending;
+}
+
 /* ------------------------------------------------------------------ *
  * Buses
  * ------------------------------------------------------------------ */

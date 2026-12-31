@@ -18,6 +18,7 @@ typedef struct {
     uint32_t bitrate;     /* Bits per second. */
     bool manual_recovery; /* CAN bus-off recovery requires BUS_ON (J2534). */
     bool listen_only;     /* CAN: never drive the bus (no ACK, error frames). */
+    bool single_shot;     /* CAN: do not retry a failed transmission. */
 } bus_cfg_t;
 
 typedef struct {

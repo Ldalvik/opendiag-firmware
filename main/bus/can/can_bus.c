@@ -509,7 +509,8 @@ static uint16_t can_sample_point_permille(int baud_rate) {
     return (baud_rate == 50000) ? 800 : 750;
 }
 
-static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
+static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only,
+                           bool single_shot) {
     esp_err_t err;
 
     if (can_bus_task_handle || can_node || rx_frame_queue ||
@@ -555,12 +556,9 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
                 .sp_permill = can_sample_point_permille(baud_rate),
             },
         .tx_queue_depth = CAN_TX_QUEUE_LEN,
-        /* Retry forever, which is what the old driver did and what the
-         * teardown path is written around: transmitting into a bus with no ECU
-         * answering is what drives the controller to bus-off, and the ELM327
-         * protocol search depends on getting there rather than on being told
-         * about a single failed frame. */
-        .fail_retry_cnt = -1,
+        /* Existing clients retain unlimited retries. Discovery opts into
+         * one attempt so a vanished peer cannot drive the bus to bus-off. */
+        .fail_retry_cnt = single_shot ? 0 : -1,
         .flags.enable_listen_only = listen_only,
     };
 
@@ -650,14 +648,13 @@ static esp_err_t can_setup(int baud_rate, bool manual, bool listen_only) {
 
     return ESP_OK;
 
-fail:
-    {
-        esp_err_t cleanup = can_bus_teardown();
-        if (cleanup != ESP_OK) {
-            ESP_LOGE(TAG, "startup cleanup incomplete: %s",
-                     esp_err_to_name(cleanup));
-        }
+fail: {
+    esp_err_t cleanup = can_bus_teardown();
+    if (cleanup != ESP_OK) {
+        ESP_LOGE(TAG, "startup cleanup incomplete: %s",
+                 esp_err_to_name(cleanup));
     }
+}
     return err;
 }
 
@@ -683,7 +680,7 @@ esp_err_t can_bus_teardown(void) {
  * ------------------------------------------------------------------ */
 
 esp_err_t can_bus_setup(int baud_rate) {
-    return can_setup(baud_rate, false, false);
+    return can_setup(baud_rate, false, false, false);
 }
 
 esp_err_t can_bus_use_aux(bool aux) {
@@ -714,7 +711,8 @@ static esp_err_t can_ops_open(const bus_cfg_t *cfg) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    return can_setup((int)cfg->bitrate, cfg->manual_recovery, cfg->listen_only);
+    return can_setup((int)cfg->bitrate, cfg->manual_recovery, cfg->listen_only,
+                     cfg->single_shot);
 }
 
 static esp_err_t can_ops_close(void) { return can_bus_teardown(); }

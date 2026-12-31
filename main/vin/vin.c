@@ -12,13 +12,18 @@ vin_status_t vin_decode(const uint8_t *field, size_t length,
     if (!field || length > VIN_FIELD_MAX)
         return VIN_INVALID;
 
-    bool different = false;
+    bool different = false, alphabet = true;
     for (size_t i = 0; i < length; ++i) {
         if (field[i] < 32 || field[i] > 126)
             return VIN_INVALID;
         different |= field[i] != field[0];
+        unsigned c = field[i];
+        alphabet &= (c >= '0' && c <= '9') ||
+                    (c >= 'A' && c <= 'Z' && c != 'I' && c != 'O' && c != 'Q');
     }
-    if (length != VIN_LENGTH || !different)
+    /* Classic printable text can be offered for correction. Publishing a
+     * VIN also requires its alphabet; the digit routine alone is permissive. */
+    if (length != VIN_LENGTH || !different || !alphabet)
         return VIN_NEEDS_CORRECTION;
 
     /* VEHICLE.APP NEWVIN.CheckDigit, after the initial text checks. */
@@ -54,7 +59,10 @@ const char *vin_status_name(vin_status_t status) {
         [VIN_NEEDS_CORRECTION] = "VIN needs manual correction",
         [VIN_CANCELLED] = "VIN read cancelled or terminal disconnected",
         [VIN_IO_ERROR] = "VIN transport or cleanup failed",
-        [VIN_BUSY] = "Vehicle bus is already in use"};
+        [VIN_BUSY] = "Vehicle bus is already in use",
+        [VIN_UNRESOLVED] = "Honda CAN system blocks K-Line discovery",
+        [VIN_CONFLICT] = "Conflicting or stale diagnostic traffic",
+        [VIN_TIMEOUT] = "VIN read timed out"};
     return (unsigned)status < sizeof(names) / sizeof(names[0]) && names[status]
                ? names[status]
                : "VIN read failed";

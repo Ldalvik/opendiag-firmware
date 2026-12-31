@@ -7,15 +7,20 @@
 #include "vin_read.h"
 
 static bool held, live, foreign_owner, fail_config, fail_close, lose_on_close;
+static bool abort_pending;
+static unsigned abort_read;
 static unsigned opens, closes, reads, starts;
 
 void td_setup(void) {
     held = foreign_owner = fail_config = fail_close = lose_on_close = false;
     live = true;
+    abort_pending = false;
+    abort_read = 0;
     opens = closes = reads = starts = 0;
 }
 static bool current(uint32_t generation) { return live && generation == 12; }
 static bool poll(void *ctx) { return live; }
+bool vif_shell_abort_pending(void) { return abort_pending; }
 static const vin_owner_t owner = {
     .generation = 12, .current = current, .poll = poll};
 
@@ -64,6 +69,8 @@ int vif_bus_ioctl(vif_owner_t who, vif_bus_t bus, bus_ioctl_t operation,
     if (request->operation != KLINE_HONDA_READ)
         return 0;
     ++reads;
+    if (abort_read == reads)
+        abort_pending = true;
     uint8_t service = request->request[2];
     if (request->length == 3) {
         reply->result = HONDA_MISS; /* Completed mode-2 miss. */
@@ -88,7 +95,7 @@ int vif_bus_ioctl(vif_owner_t who, vif_bus_t bus, bus_ioctl_t operation,
 
 TEST(a_read_owns_and_releases_one_fresh_shell_claim) {
     vin_result_t out;
-    TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(VIN_OK, honda_kline_read(&owner, &out));
     TEST_ASSERT_EQUAL_STRING("1HGEJ6622TA000001", out.text);
     TEST_ASSERT_EQUAL_INT(1, opens);
     TEST_ASSERT_EQUAL_INT(1, closes);
@@ -137,4 +144,17 @@ TEST(a_terminal_change_during_close_discards_the_vin) {
     TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, honda_kline_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(0, out.text[0]);
     TEST_ASSERT_FALSE(held);
+}
+
+TEST(a_pending_release_stops_kline_without_servicing_inside_the_ioctl) {
+    abort_pending = true;
+    vin_result_t out;
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, honda_kline_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, opens);
+    abort_pending = false;
+    abort_read = 6; /* Arrives with the complete E2 response. */
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, honda_kline_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+    TEST_ASSERT_FALSE(held);
+    TEST_ASSERT_TRUE(abort_pending);
 }

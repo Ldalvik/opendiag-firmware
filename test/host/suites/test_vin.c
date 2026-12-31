@@ -43,3 +43,19 @@ TEST(classic_correction_cases_are_not_vin_successes) {
     memcpy(text, "1HGEJ6620TA000001", 17);
     TEST_ASSERT_EQUAL_INT(VIN_NEEDS_CORRECTION, vin_decode(text, 17, &out));
 }
+
+TEST(a_valid_digit_cannot_publish_printable_non_vin_characters) {
+    /* Each text passes the legacy digit calculation. Its alphabet still
+     * needs operator correction; it cannot be a successful electronic VIN. */
+    static const char *const examples[] = {
+        "1IGEJ6621TA000001", "1OGEJ662XTA000001", "1QGEJ6622TA000001",
+        "1hGEJ6621TA000001", "1 GEJ6621TA000001", "1-GEJ6621TA000001"};
+    for (unsigned i = 0; i < sizeof(examples) / sizeof(examples[0]); ++i) {
+        vin_result_t out;
+        memset(&out, 0xa5, sizeof(out));
+        TEST_ASSERT_EQUAL_INT(
+            VIN_NEEDS_CORRECTION,
+            vin_decode((const uint8_t *)examples[i], 17, &out));
+        TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+    }
+}

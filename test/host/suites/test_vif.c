@@ -248,6 +248,28 @@ TEST(release_during_receive_waits_for_owner_service) {
     }
 }
 
+TEST(shell_abort_query_observes_but_does_not_service_release_or_recovery) {
+    for (unsigned recover = 0; recover < 2; ++recover) {
+        TEST_ASSERT_EQUAL_INT(
+            ESP_OK, vif_bus_open(VIF_OWNER_SHELL, VIF_BUS_CAN, &can500));
+        TEST_ASSERT_FALSE(vif_shell_abort_pending());
+        idf_stub_set_current_task(&other_task);
+        if (recover)
+            vif_recover_all();
+        else
+            TEST_ASSERT_EQUAL_INT(ESP_OK, vif_bus_release_all(VIF_OWNER_SHELL));
+        idf_stub_set_current_task(g_main_task);
+        TEST_ASSERT_TRUE(vif_shell_abort_pending());
+        TEST_ASSERT_TRUE(vif_shell_abort_pending());
+        TEST_ASSERT_TRUE(vif_bus_is_open(VIF_OWNER_SHELL, VIF_BUS_CAN));
+        TEST_ASSERT_TRUE(vif_shell_service());
+        TEST_ASSERT_FALSE(vif_shell_abort_pending());
+        TEST_ASSERT_EQUAL_INT(VIF_BUS_NONE,
+                              vif_bus_current(VIF_OWNER_SHELL, VIF_BUS_CAN));
+        vif_link_service();
+    }
+}
+
 /* ------------------------------------------------------------------ *
  * Claims that could not be given back
  * ------------------------------------------------------------------ */

@@ -11,6 +11,7 @@ typedef struct {
     void *ctx;
 } vin_owner_t;
 
-/* Shell-owner entry point for automatic discovery. Protocol selection stays
- * in the VIN module; the caller supplies only its lifetime and cancellation. */
+/* Shell-owner entry point for one fresh CAN -> eligible K-Line discovery.
+ * Protocol selection stays here; the caller supplies lifetime/cancellation.
+ * No result is published before clean close and a final owner check. */
 vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out);

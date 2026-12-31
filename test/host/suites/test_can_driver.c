@@ -211,6 +211,15 @@ TEST(listen_only_open_keeps_the_transceiver_silent_and_refuses_to_send) {
     TEST_ASSERT_EQUAL_INT(0, silent);
 }
 
+TEST(single_shot_open_does_not_change_the_default_retry_policy) {
+    const bus_cfg_t discovery = {.bitrate = 500000, .single_shot = true};
+    TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_ops.open(&discovery));
+    TEST_ASSERT_EQUAL_INT(0, last_cfg.fail_retry_cnt);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_teardown());
+    TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000));
+    TEST_ASSERT_EQUAL_INT(-1, last_cfg.fail_retry_cnt);
+}
+
 TEST(aux_port_uses_can1_pins_and_never_transmits) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_use_aux(true));
     TEST_ASSERT_EQUAL_INT(ESP_OK, can_bus_setup(500000)); /* a normal open */

@@ -157,6 +157,10 @@ void vif_shell_bind(void);
  */
 bool vif_shell_service(void);
 
+/* Observe cancellation inside a shell operation without tearing down a
+ * driver whose ioctl may still hold its own lock. Service after it returns. */
+bool vif_shell_abort_pending(void);
+
 /* ------------------------------------------------------------------ *
  * The link
  * ------------------------------------------------------------------ */

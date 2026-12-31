@@ -19,7 +19,8 @@ typedef struct {
 static bool current(void *ctx) {
     session_t *s = ctx;
     if (!s->cancelled)
-        s->cancelled = !s->owner.current(s->owner.generation) ||
+        s->cancelled = vif_shell_abort_pending() ||
+                       !s->owner.current(s->owner.generation) ||
                        !s->owner.poll(s->owner.ctx);
     return !s->cancelled;
 }
