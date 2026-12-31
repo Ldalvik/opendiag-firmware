@@ -8,7 +8,7 @@ enum { VIN_LENGTH = 17, VIN_TEXT_SIZE = VIN_LENGTH + 1, VIN_FIELD_MAX = 21 };
 
 typedef enum {
     VIN_OK,
-    VIN_NO_ENGINE, /* Completed clean search; only this permits fallback. */
+    VIN_NO_ENGINE, /* HDS completed a clean search with no eligible engine. */
     VIN_MISSING,
     VIN_UNAVAILABLE,
     VIN_INVALID,
@@ -19,6 +19,7 @@ typedef enum {
     VIN_UNRESOLVED,
     VIN_CONFLICT,
     VIN_TIMEOUT,
+    VIN_ABSENT, /* Generic reader completed a clean empty exchange. */
 } vin_status_t;
 
 typedef struct {

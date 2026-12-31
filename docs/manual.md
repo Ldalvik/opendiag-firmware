@@ -523,7 +523,7 @@ for the list of commands.
 | `trace j2534 on` / `trace j2534 off` | Copy the J2534 lines to this console: each request answered (with its wire sequence), each message queued, received, echoed or sent (with its channel and handle), each held read answered or timed out, and every CAN frame received (`bus rx`) or transmitted (`bus tx`), with its identifier, 3 digits for a standard frame and 8 for an extended one. A transmit that failed is `bus tx failed`. Warnings print whether or not it is on: a frame dropped for a bad CRC, header or unknown length, a receive ring overflow (once for each report to the host, with the number of messages dropped), frames lost by the bus driver before they reached the ring (once for each report to the host), a partial frame or request discarded after 2 s without input, and a request that does not decode. Same rules as `trace elm327` |
 | `elmtrace on` / `elmtrace off` | Deprecated: the same switch as `trace elm327`. Still accepted, and prints a notice each time it is used |
 | `ctrl <command>` | Run a [control command](#control-commands) |
-| `vin` | Read the VIN through classic Honda CAN discovery, then eligible Honda K-Line discovery, and show its model and year codes |
+| `vin` | Read the VIN through classic Honda CAN, Mode 09 CAN, then eligible Honda K-Line discovery, and show its model and year codes |
 | `vin show` | Read and display the full VIN |
 | `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven. Only one CAN at a time. A reset goes back to `obd` |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
@@ -535,7 +535,7 @@ for the list of commands.
 | `reboot` | Restart the adapter |
 | `reboot dl` | Restart into firmware-download mode |
 
-### Reading a Honda VIN
+### Reading a VIN
 
 Use the second USB port, the debug shell, with the vehicle stationary and the
 ignition on. Run `vin` for the model and year codes, or `vin show` to display all
@@ -544,8 +544,12 @@ or a change in the terminal's line state cancels the read. A scan allows up to
 60 seconds, plus driver cleanup.
 
 The reader first listens on the OBD CAN pair at 500 kbit/s for up to 350 ms.
-Without observed traffic it sends no CAN frames and proceeds to Honda K-Line.
-With traffic, it opens a fresh CAN session and runs classic HDS discovery:
+If that rate is quiet, it listens at 250 kbit/s for another 350 ms. It sends no
+CAN frames without observed traffic. A quiet result at both rates proceeds to
+Honda K-Line. Each scan uses only the rate it observed; it does not force another
+rate after an unsuccessful diagnostic read or reuse an earlier scan's result.
+
+At an observed 500 kbit/s, a fresh CAN session runs classic HDS discovery first:
 
 1. Send functional TesterPresent at `18DBEFF1` and collect the responding
    addresses in order, including repeated addresses. The classic caller uses
@@ -567,16 +571,18 @@ These are the classic HDS identity layouts. A short positive can identify an
 engine when at least one byte is copied past its layout's offset. A failed
 selected identity read does not substitute another tagged engine.
 
-K-Line discovery requires a completed, clean CAN result that permits it.
-Classic fuel-cell and gateway identity checks can block that transition.
+Mode 09 discovery runs only after a completed, clean HDS search with no eligible
+engine, or directly at an observed 250 kbit/s. Classic fuel-cell and gateway
+identity checks retain their existing blockers and stop the scan before Mode 09.
 An identified engine with a missing, unavailable or invalid VIN ends the read;
 it does not trigger a search for a different engine. A transport error,
 conflicting diagnostic traffic, cancellation or failed close also ends it.
-The existing Honda K-Line identification and E2 reader runs only when eligible.
+The existing Honda K-Line identification and E2 reader runs only after quiet
+CAN observation or a clean Mode 09 miss following eligible CAN discovery.
 A pending VIF recovery or release also cancels the scan. The reader observes
 that request without servicing teardown from inside a driver's ioctl.
 
-The CAN reader preserves the fresh classic provider's 100 ms initial wait,
+The HDS CAN reader preserves the fresh classic provider's 100 ms initial wait,
 1,750 ms message wait after a first frame, and 5,000 ms response-pending wait.
 The ISO-TP inter-frame timeout is separate. Only a clean empty operation can
 consume another of the three request attempts. Every transmitted CAN frame
@@ -602,13 +608,35 @@ not offer a form.
 
 The command refuses AUX_CAN and existing bus claims. It publishes a VIN only
 after closing its own session and rechecking the requesting terminal. It reads
-identification data without writing a VIN or saving vehicle selection. This
-stage supports classic Honda 500 kbit/s CAN and Honda K-Line; other CAN speeds,
-generic Mode 09 discovery and the i-HDS Selector are not implemented here.
+identification data without writing a VIN or saving vehicle selection.
+
+Mode 09 uses a separate fresh claim at the observed rate. It sends `09 02` once
+to the 11-bit functional address `7DF`. Only a clean empty or unsupported result
+allows a single request to the 29-bit functional address `18DB33F1`. Responses
+come from `7E8`–`7EF` or `18DAF1xx`; ISO-TP flow control goes to the matching
+physical address `7E0`–`7E7` or `18DAxxF1`. These requests do not use HDS retries.
+
+The initial Mode 09 responder window is 500 ms from confirmed transmission.
+Each of up to eight ECUs has independent ISO-TP state and a one-second
+inter-frame timer. Response-pending (`7F 09 78`) allows that ECU to finish
+within five seconds of the original transmission. Repeated pending replies do
+not renew that cap, admit a new ECU after the initial window, or extend another
+ECU's timer. Unsupported responses (`7F 09 11`, `12` or `31`) count as clean
+misses; other rejections, incomplete transfers, receive loss and conflicting
+diagnostic traffic stop the scan.
+
+A complete Mode 09 reply must contain exactly `49 02 01` followed by the
+17-character VIN. Every complete VIN must pass the same text and check-digit
+validation described above, and all responding VIN records must agree. A
+partial or invalid reply cannot be hidden by a valid reply from another ECU.
+Generic Mode 09 returns VIN text without selecting or classifying a Honda
+engine. Generic UDS `F190`, other CAN rates and the i-HDS Selector are not
+implemented here.
 
 Host tests use scripted responders with the firmware ISO-TP decoder and cover
-engine priority, duplicate responders, K-Line blockers, counted fields, pending
-and segmented replies, clock rollover, cancellation and cleanup failures. Live
+engine priority, duplicate responders, K-Line blockers, counted fields, both
+Mode 09 address widths and rates, interleaved ECUs, pending and segmented
+replies, clock rollover, cancellation and cleanup failures. Live
 vehicle coverage and physical timing still require a bench or vehicle check.
 
 ### Hardware and bring-up commands

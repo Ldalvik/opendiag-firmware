@@ -3,6 +3,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/firmware.cmake)
 idf_component_register(SRCS main.c
                             vin/vin.c
                             vin/vin_read.c
+                            vin/vin_can_bus.c
+                            vin/obd_can_vin.c
+                            vin/obd_can.c
                             vin/honda_vin.c
                             vin/honda_kline.c
                             vin/honda_can_vin.c

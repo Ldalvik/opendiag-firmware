@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "honda_can.h"
 #include "honda_kline.h"
+#include "obd_can.h"
 #include "vif.h"
 
 typedef struct {
@@ -24,22 +25,39 @@ static bool poll(void *ctx) {
     return !scan->cancelled;
 }
 
+static vin_status_t read_can(const vin_owner_t *owner, vin_result_t *out) {
+    vin_can_observation_t seen;
+    vin_status_t status = vin_can_observe(owner, true, &seen);
+    if (status != VIN_OK)
+        return status;
+    if (seen.bitrate == 500000) {
+        status = honda_can_read_observed(&seen, out);
+        /* HDS retains its complete engine selection and K-Line blockers.
+         * Missing VIN, rejection, partial transfer and faults stop here. */
+        if (status != VIN_NO_ENGINE)
+            return status;
+    }
+    if (!owner->poll(owner->ctx))
+        return VIN_CANCELLED;
+    return obd_can_read(&seen, out);
+}
+
 vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out) {
     if (out)
         memset(out, 0, sizeof(*out));
     if (!owner || !owner->current || !owner->poll || !out)
         return VIN_INVALID;
-    scan_t scan = {.owner = owner, .deadline = esp_timer_get_time() + 60000000};
+    scan_t scan = {.owner = owner,
+                   .deadline = esp_timer_get_time() + VIN_READ_TIMEOUT_US};
     if (!poll(&scan))
         return scan.expired ? VIN_TIMEOUT : VIN_CANCELLED;
     vin_owner_t request = *owner;
     request.poll = poll;
     request.ctx = &scan;
     vin_result_t candidate = {0};
-    vin_status_t status = honda_can_read(&request, &candidate);
-    /* Only a completed clean search with no K-Line blocker may broaden.
-     * A known engine with no VIN, partial reply or failed close ends here. */
-    if (status == VIN_NO_ENGINE && poll(&scan))
+    vin_status_t status = read_can(&request, &candidate);
+    /* Generic absence and HDS engine absence remain different results. */
+    if (status == VIN_ABSENT && poll(&scan))
         status = honda_kline_read(&request, &candidate);
     if (!poll(&scan))
         return scan.expired ? VIN_TIMEOUT : VIN_CANCELLED;

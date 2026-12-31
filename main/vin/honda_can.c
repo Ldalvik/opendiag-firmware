@@ -2,15 +2,11 @@
 #include "honda_can.h"
 
 #include <string.h>
-#include "freertos/task.h"
 #include "esp_timer.h"
-#include "can_bus.h"
 #include "honda_can_vin.h"
 #include "isotp.h"
 #include "vif.h"
 
-#define OWNER VIF_OWNER_SHELL
-#define BUS VIF_BUS_CAN
 #define RX_BASE (CAN_EFF_FLAG | 0x18daf100u)
 #define TX_BASE (CAN_EFF_FLAG | 0x18da00f1u)
 
@@ -21,129 +17,46 @@
 enum { INITIAL_US = 100000, MESSAGE_US = 1750000, PENDING_US = 5000000 };
 
 typedef struct {
-    vin_owner_t owner;
-    bool claimed, cancelled, timed_out;
-    int64_t deadline;
-    uint32_t sequence, rx_us, tx_us, request_us;
+    vin_can_bus_t bus;
+    uint32_t request_us;
 } session_t;
 
-static bool current(session_t *s) {
-    if (!s->cancelled) {
-        s->timed_out = esp_timer_get_time() >= s->deadline;
-        s->cancelled = s->timed_out || vif_shell_abort_pending() ||
-                       !s->owner.current(s->owner.generation) ||
-                       !s->owner.poll(s->owner.ctx);
-    }
-    return !s->cancelled;
-}
+enum receive_mode { INVENTORY, RESPONSE };
 
-static bool active(session_t *s) {
-    return current(s) && !can_bus_aux() && vif_bus_is_open(OWNER, BUS);
-}
-
-static vin_status_t failure(session_t *s, vin_status_t status) {
-    if (!current(s))
-        return s->timed_out ? VIN_TIMEOUT : VIN_CANCELLED;
-    return can_bus_aux() ? VIN_CANCELLED : status;
-}
-
-/* Driver timestamps wrap independently of the 64-bit scan deadline. */
-static int64_t at(uint32_t stamp) {
-    int64_t now = esp_timer_get_time();
-    return now - ((uint32_t)now - stamp);
-}
-
-static vin_status_t close_session(session_t *s, vin_status_t status) {
-    if (s->claimed) {
-        if (vif_bus_current(OWNER, BUS) != BUS)
-            return failure(s, VIN_IO_ERROR);
-        if (vif_bus_close(OWNER, BUS) != ESP_OK)
-            return failure(s, VIN_IO_ERROR);
-        s->claimed = false;
-    }
-    return failure(s, status);
-}
-
-static vin_status_t open_session(session_t *s, bool listen_only) {
-    if (!current(s))
-        return failure(s, VIN_CANCELLED);
-    if (can_bus_aux() || vif_bus_current(OWNER, BUS) != VIF_BUS_NONE)
-        return VIN_BUSY;
-    const vif_bus_cfg_t cfg = {.bitrate = 500000,
-                               .manual_recovery = true,
-                               .listen_only = listen_only,
-                               .single_shot = true};
-    s->sequence = 0;
-    s->rx_us = (uint32_t)esp_timer_get_time();
-    esp_err_t error = vif_bus_open(OWNER, BUS, &cfg);
-    if (error == ESP_OK) {
-        s->claimed = true;
-        return VIN_OK;
-    }
-    /* Only this open could have created a retained shell reservation. */
-    s->claimed = vif_bus_current(OWNER, BUS) == BUS;
-    return close_session(s, error == ESP_ERR_INVALID_STATE && !s->claimed
-                                ? VIN_BUSY
-                                : VIN_IO_ERROR);
-}
-
-static bool diagnostic(uint32_t id) {
-    uint32_t address = id & CAN_EFF_MASK;
-    if (!(id & CAN_EFF_FLAG))
-        return address >= 0x7df && address <= 0x7ef;
-    return (address & 0x1fff0000u) == 0x18da0000u ||
-           (address & 0x1fff0000u) == 0x18db0000u;
-}
-
-enum receive_mode { MONITOR, INVENTORY, RESPONSE };
-
-/* NO_ENGINE means an empty receive window, never a completed scan result.
- * A queued frame may meet a window by its wire timestamp, but a busy queue
- * cannot keep the task draining indefinitely. RAW304 has its own pass filter.
- */
+/* RAW304's pass filter precedes timestamp and payload checks. Its window
+ * and empty-operation semantics belong to HDS, not the shared CAN helper. */
 static vin_status_t receive(session_t *s, struct can_frame *frame,
                             int64_t until, enum receive_mode mode) {
-    bool traffic = false;
     for (unsigned drained = 0; drained < 4096;) {
-        if (!active(s))
-            return failure(s, VIN_IO_ERROR);
+        if (!vin_can_active(&s->bus))
+            return vin_can_failure(&s->bus, VIN_IO_ERROR);
         int64_t now = esp_timer_get_time();
         if (now > until + 20000)
             return VIN_IO_ERROR;
-        bool drain = now >= until || (mode == MONITOR && traffic);
+        bool drain = now >= until;
         bus_msg_t msg;
         bus_msg_init(&msg, frame->data, sizeof(frame->data));
-        int n = vif_bus_recv(OWNER, BUS, &msg, drain ? 0 : 1);
-        if (n == BUS_ERR_TIMEOUT) {
+        int n = 0;
+        vin_status_t status = vin_can_receive(&s->bus, &msg, drain ? 0 : 1, &n);
+        if (status == VIN_ABSENT) {
             if (drain)
-                return traffic ? VIN_OK : VIN_NO_ENGINE;
+                return VIN_NO_ENGINE;
             continue;
         }
+        if (status != VIN_OK)
+            return status;
         ++drained;
-        now = esp_timer_get_time();
-        if (n < 0 || msg.status || msg.sequence != s->sequence + 1)
-            return VIN_IO_ERROR;
-        s->sequence = msg.sequence;
         if (mode == INVENTORY && (msg.id & ~0xffu) != RX_BASE)
             continue;
-        if ((int32_t)(msg.timestamp_us - s->rx_us) < 0 ||
-            (int32_t)((uint32_t)now - msg.timestamp_us) < 0)
-            return VIN_CONFLICT;
-        s->rx_us = msg.timestamp_us;
-        if (n != msg.len || n > 8 || (msg.id & CAN_RTR_FLAG)) {
-            if (mode == MONITOR && !diagnostic(msg.id))
-                continue;
+        status = vin_can_stamp(&s->bus, msg.timestamp_us);
+        if (status != VIN_OK)
+            return status;
+        if (n != msg.len || n > 8 || (msg.id & CAN_RTR_FLAG))
             return VIN_INVALID;
-        }
-        if (!diagnostic(msg.id)) {
-            uint32_t mask =
-                (msg.id & CAN_EFF_FLAG) ? CAN_EFF_MASK : CAN_SFF_MASK;
-            if (mode == MONITOR && n > 0 && !(msg.id & ~(mask | CAN_EFF_FLAG)))
-                traffic = true;
+        if (!vin_can_diagnostic(msg.id))
             continue;
-        }
-        if (mode == MONITOR || (int32_t)(s->rx_us - s->request_us) <= 0 ||
-            at(s->rx_us) >= until)
+        if ((int32_t)(s->bus.rx_us - s->request_us) <= 0 ||
+            vin_can_at(s->bus.rx_us) >= until)
             return VIN_CONFLICT;
         if ((msg.id & ~0xffu) != RX_BASE)
             return VIN_CONFLICT;
@@ -158,61 +71,18 @@ static vin_status_t receive(session_t *s, struct can_frame *frame,
 
 static vin_status_t send_frame(session_t *s, const struct can_frame *frame,
                                bool request) {
-    bus_msg_t msg;
-    bus_msg_tx(&msg, frame->data, frame->dlc, frame->id);
-    int64_t start = esp_timer_get_time();
-    while (active(s) && esp_timer_get_time() - start < 250000) {
-        /* Service requests must not overtake unread diagnostics. RX may
-         * race this drain: admission checks the processed sequence atomically.
-         * FC is inside an existing exchange, where other functional replies
-         * may already be queued and must remain available to the collector. */
-        if (request) {
-            struct can_frame queued;
-            vin_status_t status =
-                receive(s, &queued, esp_timer_get_time(), MONITOR);
-            if (status != VIN_NO_ENGINE && status != VIN_OK)
-                return status;
-        }
-        uint32_t flags = BUS_TX_WAIT_DONE | (request ? BUS_TX_CHECK_RX : 0);
-        if (vif_bus_submit(OWNER, BUS, &msg, flags, s->sequence))
-            return VIN_IO_ERROR;
-        bool retry_admission = false;
-        while (active(s) && esp_timer_get_time() - start < 250000) {
-            bus_tx_result_t tx;
-            if (!vif_bus_tx_poll(OWNER, BUS, &tx) || !tx.complete) {
-                vTaskDelay(1);
-                continue;
-            }
-            if (request && tx.status == BUS_ERR_RX_PENDING && !tx.started &&
-                !tx.ended) {
-                retry_admission = true;
-                break; /* No wire attempt and no HDS retry was consumed. */
-            }
-            if (tx.status || !tx.started || !tx.ended)
-                return VIN_IO_ERROR;
-            if ((int32_t)(tx.started_us - (uint32_t)start) < 0 ||
-                (int32_t)(tx.ended_us - tx.started_us) < 0 ||
-                (int32_t)((uint32_t)esp_timer_get_time() - tx.ended_us) < 0)
-                return VIN_CONFLICT;
-            s->tx_us = tx.ended_us;
-            if (request)
-                s->request_us = tx.ended_us;
-            return VIN_OK;
-        }
-        if (!retry_admission)
-            break;
-    }
-    vif_bus_tx_cancel(OWNER, BUS);
-    vif_bus_tx_wait(OWNER, BUS);
-    return failure(s, VIN_IO_ERROR);
+    vin_status_t status = vin_can_send(&s->bus, frame, request);
+    if (status == VIN_OK && request)
+        s->request_us = s->bus.tx_us;
+    return status;
 }
 
 static vin_status_t inventory(void *ctx, uint8_t *addresses, size_t capacity,
                               size_t *count) {
     session_t *s = ctx;
     struct can_frame frame;
-    vin_status_t status = receive(s, &frame, esp_timer_get_time(), MONITOR);
-    if (status != VIN_NO_ENGINE && status != VIN_OK)
+    vin_status_t status = vin_can_monitor(&s->bus, esp_timer_get_time());
+    if (status != VIN_ABSENT && status != VIN_OK)
         return status;
     const struct can_frame request = {
         .id = CAN_EFF_FLAG | 0x18dbeff1u, .dlc = 3, .data = {2, 0x3e, 0}};
@@ -266,7 +136,7 @@ static vin_status_t flow_control(session_t *s, isotp_rx_t *rx) {
     vin_status_t status = send_frame(s, &frame, false);
     if (status != VIN_OK)
         return status;
-    return isotp_rx_confirm(rx, true, s->tx_us) ? VIN_INVALID : VIN_OK;
+    return isotp_rx_confirm(rx, true, s->bus.tx_us) ? VIN_INVALID : VIN_OK;
 }
 
 static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
@@ -283,7 +153,7 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
     isotp_rx_t rx;
     isotp_rx_init(&rx, &cfg, NULL, ISOTP_MAX_PAYLOAD);
     uint8_t prefix[3 + VIN_FIELD_MAX] = {0};
-    int64_t until = at(s->tx_us) + INITIAL_US;
+    int64_t until = vin_can_at(s->bus.tx_us) + INITIAL_US;
     bool pending = false;
     for (;;) {
         status = receive(s, &frame, message_deadline(&rx, until), RESPONSE);
@@ -294,7 +164,8 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
         /* FC belongs to this request, but its consecutive frames must be
          * newer than FC itself. Other functional responders need only be
          * newer than the original request, not this transport control. */
-        if (rx.state == ISOTP_RX_CF && (int32_t)(s->rx_us - s->tx_us) <= 0)
+        if (rx.state == ISOTP_RX_CF &&
+            (int32_t)(s->bus.rx_us - s->bus.tx_us) <= 0)
             return VIN_CONFLICT;
         bool single = frame.data[0] >= 1 && frame.data[0] <= 7;
         if (!rx.offset && single &&
@@ -302,7 +173,7 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
               frame.data[2] != 0x22) ||
              (frame.data[1] >= 0x40 && frame.data[1] < 0x7f &&
               frame.data[1] != 0x62))) {
-            until = at(s->rx_us) + INITIAL_US;
+            until = vin_can_at(s->bus.rx_us) + INITIAL_US;
             pending = false;
             continue;
         }
@@ -310,7 +181,7 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
             if (rx.offset)
                 return VIN_INVALID;
             if (frame.data[3] == 0x78) {
-                until = at(s->rx_us) + PENDING_US;
+                until = vin_can_at(s->bus.rx_us) + PENDING_US;
                 pending = true;
                 continue;
             }
@@ -325,7 +196,7 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
             return VIN_OK;
         }
         isotp_segment_t segment;
-        int rc = isotp_rx_feed(&rx, &frame, s->rx_us, &segment);
+        int rc = isotp_rx_feed(&rx, &frame, s->bus.rx_us, &segment);
         if (rc <= ISOTP_IGNORED || segment.replaced || segment.padding_error)
             return VIN_INVALID;
         if (segment.offset < sizeof(prefix)) {
@@ -348,7 +219,8 @@ static vin_status_t read_attempt(session_t *s, uint8_t address, uint16_t did,
             return *length ? VIN_OK : VIN_UNAVAILABLE;
         }
         if (segment.started) {
-            until = at(s->rx_us) + (pending ? PENDING_US : MESSAGE_US);
+            until =
+                vin_can_at(s->bus.rx_us) + (pending ? PENDING_US : MESSAGE_US);
             status = flow_control(s, &rx);
             if (status != VIN_OK)
                 return status;
@@ -390,7 +262,7 @@ static vin_status_t classify(void *ctx, uint8_t address) {
             isotp_config_default(TX_BASE | ((uint32_t)address << 8), source);
         isotp_rx_t rx;
         isotp_rx_init(&rx, &cfg, NULL, ISOTP_MAX_PAYLOAD);
-        int64_t until = at(s->tx_us) + INITIAL_US;
+        int64_t until = vin_can_at(s->bus.tx_us) + INITIAL_US;
         bool done = false, aggregate = false, pending = false;
         uint8_t service = 0;
         for (;;) {
@@ -415,19 +287,20 @@ static vin_status_t classify(void *ctx, uint8_t address) {
                     return VIN_CONFLICT;
                 if (frame.data[3] != 0x78)
                     return VIN_OK;
-                until = at(s->rx_us) + PENDING_US;
+                until = vin_can_at(s->bus.rx_us) + PENDING_US;
                 pending = true;
                 continue;
             }
             if (single && (done || (frame.id != source && !rx.offset))) {
-                until = at(s->rx_us) + INITIAL_US;
+                until = vin_can_at(s->bus.rx_us) + INITIAL_US;
                 pending = false;
             }
             if (frame.id != source) {
                 aggregate |= positive;
                 continue;
             }
-            if (rx.state == ISOTP_RX_CF && (int32_t)(s->rx_us - s->tx_us) <= 0)
+            if (rx.state == ISOTP_RX_CF &&
+                (int32_t)(s->bus.rx_us - s->bus.tx_us) <= 0)
                 return VIN_CONFLICT;
             if (done) {
                 if (single && (positive || frame.data[1] != 0x41))
@@ -435,14 +308,14 @@ static vin_status_t classify(void *ctx, uint8_t address) {
                 return VIN_CONFLICT;
             }
             isotp_segment_t segment;
-            int rc = isotp_rx_feed(&rx, &frame, s->rx_us, &segment);
+            int rc = isotp_rx_feed(&rx, &frame, s->bus.rx_us, &segment);
             if (rc <= ISOTP_IGNORED || segment.replaced ||
                 segment.padding_error)
                 return VIN_INVALID;
             if (segment.started)
                 service = segment.data[0];
             if (rc == ISOTP_COMPLETE) {
-                until = at(s->rx_us) + INITIAL_US;
+                until = vin_can_at(s->bus.rx_us) + INITIAL_US;
                 pending = false;
                 if (service != 0x41) {
                     isotp_rx_init(&rx, &cfg, NULL, ISOTP_MAX_PAYLOAD);
@@ -452,7 +325,8 @@ static vin_status_t classify(void *ctx, uint8_t address) {
                     return VIN_INVALID;
                 done = true;
             } else if (segment.started) {
-                until = at(s->rx_us) + (pending ? PENDING_US : MESSAGE_US);
+                until = vin_can_at(s->bus.rx_us) +
+                        (pending ? PENDING_US : MESSAGE_US);
                 status = flow_control(s, &rx);
                 if (status != VIN_OK)
                     return status;
@@ -462,22 +336,18 @@ static vin_status_t classify(void *ctx, uint8_t address) {
     return VIN_OK;
 }
 
-vin_status_t honda_can_read(const vin_owner_t *owner, vin_result_t *out) {
+vin_status_t honda_can_read_observed(const vin_can_observation_t *seen,
+                                     vin_result_t *out) {
     if (out)
         memset(out, 0, sizeof(*out));
-    if (!owner || !owner->current || !owner->poll || !out)
+    if (!seen || seen->bitrate != 500000 || !out)
         return VIN_INVALID;
-    session_t session = {.owner = *owner,
-                         .deadline = esp_timer_get_time() + 60000000};
-    vin_status_t status = open_session(&session, true);
+    session_t session = {0};
+    vin_status_t status =
+        vin_can_init(&session.bus, &seen->owner, seen->deadline);
     if (status != VIN_OK)
         return status;
-    struct can_frame frame;
-    status = receive(&session, &frame, esp_timer_get_time() + 350000, MONITOR);
-    status = close_session(&session, status);
-    if (status != VIN_OK)
-        return status;
-    status = open_session(&session, false);
+    status = vin_can_open(&session.bus, seen->bitrate, false);
     if (status != VIN_OK)
         return status;
     const honda_can_vin_io_t io = {.ctx = &session,
@@ -486,8 +356,20 @@ vin_status_t honda_can_read(const vin_owner_t *owner, vin_result_t *out) {
                                    .classify = classify};
     vin_result_t candidate = {0};
     status = honda_can_vin_read(&io, &candidate);
-    status = close_session(&session, status);
+    status = vin_can_close(&session.bus, status);
     if (status == VIN_OK)
         *out = candidate;
     return status;
+}
+
+vin_status_t honda_can_read(const vin_owner_t *owner, vin_result_t *out) {
+    if (out)
+        memset(out, 0, sizeof(*out));
+    if (!out)
+        return VIN_INVALID;
+    vin_can_observation_t seen;
+    vin_status_t status = vin_can_observe(owner, false, &seen);
+    if (status != VIN_OK)
+        return status == VIN_ABSENT ? VIN_NO_ENGINE : status;
+    return honda_can_read_observed(&seen, out);
 }
