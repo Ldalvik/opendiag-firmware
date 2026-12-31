@@ -6,13 +6,14 @@
 #include "esp_timer.h"
 #include "isotp.h"
 #include "obd_can_vin.h"
+#include "uds_can_vin.h"
 
 enum { MAX_RESPONDERS = 8, REPLY_US = 500000, PENDING_US = 5000000 };
 
 typedef struct {
     isotp_rx_t rx;
     uint32_t after;
-    uint8_t data[OBD_CAN_VIN_SIZE];
+    uint8_t data[UDS_CAN_VIN_MAX];
     bool complete, unsupported, pending;
 } responder_t;
 
@@ -22,6 +23,7 @@ typedef struct {
     size_t count;
     uint32_t sent_us;
     int64_t reply_until, pending_until;
+    bool uds;
 } scan_t;
 
 static uint32_t physical(uint32_t response, bool extended) {
@@ -107,13 +109,14 @@ static vin_status_t feed(scan_t *s, responder_t *r, struct can_frame *frame) {
     if (!r->pending && !r->rx.offset && received >= s->reply_until)
         return VIN_CONFLICT;
 
-    if (!memcmp(frame->data, "\x03\x7f\x09", 3)) {
+    if (frame->data[0] == 3 && frame->data[1] == 0x7f &&
+        frame->data[2] == (s->uds ? 0x22 : 0x09)) {
         if (r->rx.offset)
             return VIN_INVALID;
         uint8_t code = frame->data[3];
         if (code == 0x78) {
-            r->pending =
-                true; /* Fixed cap from TX; repeated 78 never renews it. */
+            /* Fixed cap from TX; repeated 78 never renews it. */
+            r->pending = true;
             return VIN_OK;
         }
         if (code != 0x11 && code != 0x12 && code != 0x31)
@@ -124,8 +127,12 @@ static vin_status_t feed(scan_t *s, responder_t *r, struct can_frame *frame) {
     }
     isotp_segment_t segment;
     int rc = isotp_rx_feed(&r->rx, frame, s->bus.rx_us, &segment);
-    if (rc <= ISOTP_IGNORED || segment.replaced || segment.padding_error ||
-        r->rx.total != OBD_CAN_VIN_SIZE || memcmp(r->data, "\x49\x02\x01", 3))
+    if (rc <= ISOTP_IGNORED || segment.replaced || segment.padding_error)
+        return VIN_INVALID;
+    bool shape = s->uds ? uds_can_vin_shape(r->data, r->rx.total)
+                        : r->rx.total == OBD_CAN_VIN_SIZE &&
+                              !memcmp(r->data, "\x49\x02\x01", 3);
+    if (!shape)
         return VIN_INVALID;
     if (rc == ISOTP_COMPLETE) {
         r->pending = false;
@@ -160,7 +167,8 @@ static vin_status_t finish(const scan_t *s, vin_result_t *out) {
             return VIN_INVALID;
         vin_result_t other;
         vin_status_t status =
-            obd_can_vin_decode(r->data, sizeof(r->data), &other);
+            s->uds ? uds_can_vin_decode(r->data, r->rx.total, &other)
+                   : obd_can_vin_decode(r->data, r->rx.total, &other);
         if (status != VIN_OK)
             return status;
         if (found && memcmp(candidate.text, other.text, VIN_TEXT_SIZE))
@@ -174,13 +182,14 @@ static vin_status_t finish(const scan_t *s, vin_result_t *out) {
     return VIN_OK;
 }
 
-static vin_status_t request(scan_t *s, bool extended, vin_result_t *out) {
+static vin_status_t request(scan_t *s, uint32_t tx, vin_result_t *out) {
     memset(s->responders, 0, sizeof(s->responders));
     s->count = 0;
-    const struct can_frame frame = {.id = extended ? CAN_EFF_FLAG | 0x18db33f1u
-                                                   : 0x7dfu,
-                                    .dlc = 8,
-                                    .data = {2, 9, 2}};
+    bool extended = (tx & CAN_EFF_FLAG) != 0;
+    bool functional = tx == 0x7df || tx == (CAN_EFF_FLAG | 0x18db33f1u);
+    struct can_frame frame = {.id = tx, .dlc = 8, .data = {2, 9, 2}};
+    if (s->uds)
+        memcpy(frame.data, "\x03\x22\xf1\x90", 4);
     vin_status_t status = vin_can_send(&s->bus, &frame, true);
     if (status != VIN_OK)
         return status;
@@ -211,7 +220,7 @@ static vin_status_t request(scan_t *s, bool extended, vin_result_t *out) {
         if (status != VIN_OK)
             return status;
         uint32_t target = physical(reply.id, extended);
-        if (!target)
+        if (!target || (!functional && target != tx))
             return VIN_CONFLICT;
         size_t slot = 0;
         while (slot < s->count &&
@@ -233,13 +242,13 @@ static vin_status_t request(scan_t *s, bool extended, vin_result_t *out) {
     }
 }
 
-vin_status_t obd_can_read(const vin_can_observation_t *seen,
-                          vin_result_t *out) {
+static vin_status_t read_can(const vin_can_observation_t *seen,
+                             vin_result_t *out, bool uds) {
     if (out)
         memset(out, 0, sizeof(*out));
     if (!out || !seen || (seen->bitrate != 500000 && seen->bitrate != 250000))
         return VIN_INVALID;
-    scan_t scan = {0};
+    scan_t scan = {.uds = uds};
     vin_status_t status = vin_can_init(&scan.bus, &seen->owner, seen->deadline);
     if (status != VIN_OK)
         return status;
@@ -247,11 +256,39 @@ vin_status_t obd_can_read(const vin_can_observation_t *seen,
     if (status != VIN_OK)
         return status;
     vin_result_t candidate = {0};
-    status = request(&scan, false, &candidate);
+    status = request(&scan, 0x7df, &candidate);
     if (status == VIN_ABSENT)
-        status = request(&scan, true, &candidate);
+        status = request(&scan, CAN_EFF_FLAG | 0x18db33f1u, &candidate);
+    if (uds) {
+        /* Bounded engine targets from the existing OpenDIAG profiles.
+         * 0E/11 are Honda 500 kbit/s endpoints, never guessed at 250. */
+        static const struct {
+            uint32_t id;
+            bool only_500;
+        } targets[] = {{0x7e0, false},
+                       {CAN_EFF_FLAG | 0x18da0ef1u, true},
+                       {CAN_EFF_FLAG | 0x18da10f1u, false},
+                       {CAN_EFF_FLAG | 0x18da11f1u, true}};
+        for (size_t i = 0;
+             status == VIN_ABSENT && i < sizeof(targets) / sizeof(targets[0]);
+             ++i) {
+            if (seen->bitrate == 250000 && targets[i].only_500)
+                continue;
+            status = request(&scan, targets[i].id, &candidate);
+        }
+    }
     status = vin_can_close(&scan.bus, status);
     if (status == VIN_OK)
         *out = candidate;
     return status;
+}
+
+vin_status_t obd_can_read(const vin_can_observation_t *seen,
+                          vin_result_t *out) {
+    return read_can(seen, out, false);
+}
+
+vin_status_t uds_can_read(const vin_can_observation_t *seen,
+                          vin_result_t *out) {
+    return read_can(seen, out, true);
 }

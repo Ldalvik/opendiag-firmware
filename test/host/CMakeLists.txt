@@ -120,6 +120,8 @@ set(SUITES
     test_vin_can_bus
     test_obd_can_vin
     test_obd_can
+    test_uds_can_vin
+    test_uds_can
     test_isotp
     test_bus_params
     test_elm327_at
@@ -199,8 +201,10 @@ set(test_honda_can_FW ${test_honda_can_vin_FW} ${FW_DIR}/vin/honda_can.c
 set(test_vin_read_FW ${FW_DIR}/vin/vin_read.c)
 set(test_vin_can_bus_FW ${FW_DIR}/vin/vin_can_bus.c)
 set(test_obd_can_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/obd_can_vin.c)
-set(test_obd_can_FW ${test_obd_can_vin_FW} ${FW_DIR}/vin/obd_can.c
+set(test_obd_can_FW ${test_obd_can_vin_FW} ${FW_DIR}/vin/uds_can_vin.c ${FW_DIR}/vin/obd_can.c
     ${FW_DIR}/vin/vin_can_bus.c ${FW_DIR}/frontend/isotp.c)
+set(test_uds_can_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/uds_can_vin.c)
+set(test_uds_can_FW ${test_obd_can_FW})
 set(test_kline_driver_FW ${FW_DIR}/bus/kline/kline_codec.c ${FW_DIR}/bus/bus.c
     ${FW_DIR}/util/utility.c driver_stubs/driver_rtos.c)
 set(test_j1850_lifecycle_FW ${FW_DIR}/bus/j1850/j1850_lifecycle.c)

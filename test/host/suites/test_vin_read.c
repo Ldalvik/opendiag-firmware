@@ -7,9 +7,10 @@
 #include "td_test.h"
 #include "vif.h"
 
-static bool live, cancel_can, abort_pending, abort_can, abort_kline, abort_obd;
-static vin_status_t observe_status, obd_status;
-static unsigned observe_calls, obd_calls, bitrate;
+static bool live, cancel_can, abort_pending, abort_can, abort_kline, abort_obd,
+    abort_uds;
+static vin_status_t observe_status, obd_status, uds_status;
+static unsigned observe_calls, obd_calls, uds_calls, bitrate;
 static vin_status_t can_status, kline_status;
 static unsigned can_calls, kline_calls, elapsed;
 
@@ -21,9 +22,10 @@ void td_setup(void) {
     can_calls = kline_calls = elapsed = 0;
     observe_status = VIN_OK;
     obd_status = VIN_ABSENT;
-    observe_calls = obd_calls = 0;
+    uds_status = VIN_ABSENT;
+    observe_calls = obd_calls = uds_calls = 0;
     bitrate = 500000;
-    abort_obd = false;
+    abort_obd = abort_uds = false;
     can_status = VIN_NO_ENGINE;
     kline_status = VIN_OK;
 }
@@ -52,6 +54,19 @@ vin_status_t obd_can_read(const vin_can_observation_t *seen,
         abort_pending = true;
     memcpy(out->text, "1HGEJ6622TA000001", 18);
     return obd_status;
+}
+
+vin_status_t uds_can_read(const vin_can_observation_t *seen,
+                          vin_result_t *out) {
+    ++uds_calls;
+    TEST_ASSERT_EQUAL_INT(1, obd_calls);
+    TEST_ASSERT_EQUAL_INT(VIN_ABSENT, obd_status);
+    TEST_ASSERT_EQUAL_INT(bitrate, seen->bitrate);
+    TEST_ASSERT_TRUE(seen->owner.poll(seen->owner.ctx));
+    if (abort_uds)
+        abort_pending = true;
+    memcpy(out->text, "1HGEJ6622TA000001", 18);
+    return uds_status;
 }
 
 vin_status_t honda_can_read_observed(const vin_can_observation_t *seen,
@@ -94,13 +109,14 @@ TEST(pending_vif_recovery_cancels_before_open_or_at_either_reader) {
     }
 }
 
-TEST(only_clean_hds_and_obd_misses_permit_kline) {
+TEST(only_clean_hds_mode09_and_uds_misses_permit_kline) {
     vin_result_t out;
     TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(1, can_calls);
     TEST_ASSERT_EQUAL_INT(1, kline_calls);
     TEST_ASSERT_EQUAL_INT(1, observe_calls);
     TEST_ASSERT_EQUAL_INT(1, obd_calls);
+    TEST_ASSERT_EQUAL_INT(1, uds_calls);
     TEST_ASSERT_EQUAL_STRING("1HGEJ6622TA000001", out.text);
 }
 TEST(all_can_terminal_outcomes_end_the_scan) {
@@ -122,6 +138,7 @@ TEST(all_can_terminal_outcomes_end_the_scan) {
         TEST_ASSERT_EQUAL_INT(can_status, vin_read(&owner, &out));
         TEST_ASSERT_EQUAL_INT(0, kline_calls);
         TEST_ASSERT_EQUAL_INT(0, obd_calls);
+        TEST_ASSERT_EQUAL_INT(0, uds_calls);
         if (can_status != VIN_OK)
             TEST_ASSERT_EQUAL_INT(0, out.text[0]);
     }
@@ -152,6 +169,7 @@ TEST(generic_can_success_is_only_after_an_eligible_hds_miss) {
     TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(1, can_calls);
     TEST_ASSERT_EQUAL_INT(1, obd_calls);
+    TEST_ASSERT_EQUAL_INT(0, uds_calls);
     TEST_ASSERT_EQUAL_INT(0, kline_calls);
     TEST_ASSERT_EQUAL_STRING("1HGEJ6622TA000001", out.text);
 }
@@ -164,18 +182,20 @@ TEST(observed_250_uses_generic_can_without_a_500k_hds_open) {
     TEST_ASSERT_EQUAL_INT(1, obd_calls);
     TEST_ASSERT_EQUAL_INT(0, kline_calls);
 }
-TEST(quiet_can_skips_both_can_readers_but_faults_do_not_fallback) {
+TEST(quiet_can_skips_can_readers_but_faults_do_not_fallback) {
     observe_status = VIN_ABSENT;
     vin_result_t out;
     TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(0, can_calls);
     TEST_ASSERT_EQUAL_INT(0, obd_calls);
+    TEST_ASSERT_EQUAL_INT(0, uds_calls);
     TEST_ASSERT_EQUAL_INT(1, kline_calls);
     td_setup();
     observe_status = VIN_IO_ERROR;
     TEST_ASSERT_EQUAL_INT(VIN_IO_ERROR, vin_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(0, can_calls);
     TEST_ASSERT_EQUAL_INT(0, obd_calls);
+    TEST_ASSERT_EQUAL_INT(0, uds_calls);
     TEST_ASSERT_EQUAL_INT(0, kline_calls);
 }
 TEST(generic_faults_pending_and_invalid_fields_never_yield_to_kline) {
@@ -188,11 +208,61 @@ TEST(generic_faults_pending_and_invalid_fields_never_yield_to_kline) {
         vin_result_t out;
         TEST_ASSERT_EQUAL_INT(obd_status, vin_read(&owner, &out));
         TEST_ASSERT_EQUAL_INT(0, kline_calls);
+        TEST_ASSERT_EQUAL_INT(0, uds_calls);
         TEST_ASSERT_EQUAL_INT(0, out.text[0]);
     }
     td_setup();
     abort_obd = true;
     obd_status = VIN_OK;
+    vin_result_t out;
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, kline_calls);
+    TEST_ASSERT_EQUAL_INT(0, uds_calls);
+    TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+}
+
+TEST(cancellation_after_a_clean_mode09_miss_cannot_open_uds) {
+    abort_obd = true;
+    vin_result_t out;
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(1, obd_calls);
+    TEST_ASSERT_EQUAL_INT(0, uds_calls);
+    TEST_ASSERT_EQUAL_INT(0, kline_calls);
+    TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+}
+
+TEST(uds_success_follows_clean_mode09_at_both_observed_rates) {
+    for (unsigned slow = 0; slow < 2; ++slow) {
+        td_setup();
+        bitrate = slow ? 250000 : 500000;
+        uds_status = VIN_OK;
+        vin_result_t out;
+        TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(!slow, can_calls);
+        TEST_ASSERT_EQUAL_INT(1, obd_calls);
+        TEST_ASSERT_EQUAL_INT(1, uds_calls);
+        TEST_ASSERT_EQUAL_INT(0, kline_calls);
+        TEST_ASSERT_EQUAL_STRING("1HGEJ6622TA000001", out.text);
+    }
+}
+
+TEST(uds_terminal_results_and_cancellation_never_permit_kline) {
+    const vin_status_t statuses[] = {VIN_INVALID,     VIN_NEEDS_CORRECTION,
+                                     VIN_UNAVAILABLE, VIN_TIMEOUT,
+                                     VIN_CONFLICT,    VIN_BUSY,
+                                     VIN_IO_ERROR,    VIN_CANCELLED};
+    for (unsigned i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
+        td_setup();
+        uds_status = statuses[i];
+        vin_result_t out;
+        TEST_ASSERT_EQUAL_INT(uds_status, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(1, uds_calls);
+        TEST_ASSERT_EQUAL_INT(0, kline_calls);
+        TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+    }
+    td_setup();
+    uds_status = VIN_OK;
+    abort_uds = true;
     vin_result_t out;
     TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, vin_read(&owner, &out));
     TEST_ASSERT_EQUAL_INT(0, kline_calls);

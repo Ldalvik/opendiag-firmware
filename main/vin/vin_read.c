@@ -39,7 +39,12 @@ static vin_status_t read_can(const vin_owner_t *owner, vin_result_t *out) {
     }
     if (!owner->poll(owner->ctx))
         return VIN_CANCELLED;
-    return obd_can_read(&seen, out);
+    status = obd_can_read(&seen, out);
+    if (status != VIN_ABSENT)
+        return status;
+    if (!owner->poll(owner->ctx))
+        return VIN_CANCELLED;
+    return uds_can_read(&seen, out);
 }
 
 vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out) {

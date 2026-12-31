@@ -13,7 +13,8 @@ typedef struct {
     void *ctx;
 } vin_owner_t;
 
-/* Shell-owner entry point for fresh HDS CAN -> Mode 09 -> eligible K-Line.
- * Protocol selection stays here; the caller supplies lifetime/cancellation.
- * No result is published before clean close and a final owner check. */
+/* Shell-owner entry point for fresh HDS CAN -> Mode 09 -> UDS -> eligible
+ * K-Line. Protocol selection stays here; the caller supplies
+ * lifetime/cancellation. No result is published before clean close and a final
+ * owner check. */
 vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out);

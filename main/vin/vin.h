@@ -19,7 +19,8 @@ typedef enum {
     VIN_UNRESOLVED,
     VIN_CONFLICT,
     VIN_TIMEOUT,
-    VIN_ABSENT, /* Generic reader completed a clean empty exchange. */
+    VIN_ABSENT, /* Generic reader completed only clean empty/unsupported
+                   exchanges. */
 } vin_status_t;
 
 typedef struct {
