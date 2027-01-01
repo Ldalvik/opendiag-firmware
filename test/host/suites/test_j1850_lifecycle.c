@@ -109,6 +109,13 @@ esp_err_t gptimer_del_timer(gptimer_handle_t timer) {
     return ESP_OK;
 }
 
+TEST(only_an_open_active_j1850_claim_may_transmit_or_enable_ifr) {
+    TEST_ASSERT_FALSE(j1850_can_transmit(false, false));
+    TEST_ASSERT_FALSE(j1850_can_transmit(false, true));
+    TEST_ASSERT_FALSE(j1850_can_transmit(true, true));
+    TEST_ASSERT_TRUE(j1850_can_transmit(true, false));
+}
+
 TEST(rmt_cleanup_retains_failed_handle_and_retries_completed_steps_safely) {
     for (int fail = RMT_DISABLE; fail <= RMT_DELETE; fail++) {
         td_setup();

@@ -13,8 +13,7 @@ typedef struct {
     void *ctx;
 } vin_owner_t;
 
-/* Shell-owner entry point for fresh HDS CAN -> Mode 09 -> UDS -> eligible
- * Honda K-Line -> generic OBD K-Line. Protocol selection stays here; the caller
- * supplies lifetime/cancellation. No result is published before clean close and
- * a final owner check. */
+/* Observed CAN uses HDS, Mode 09 and UDS as eligible. Quiet CAN permits
+ * passive J1850 discovery. Only a clean miss can reach Honda then generic
+ * K-Line. No VIN is published before clean close and a final owner check. */
 vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out);

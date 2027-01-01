@@ -271,6 +271,7 @@ struct rx_frame {
 static struct {
     _Atomic bool started;
     bool initialized;
+    bool listen_only;
     bool tx_enabled;
     bool rx_enabled;
     j1850_callback_guard_t rx_guard;
@@ -525,11 +526,9 @@ static bool IRAM_ATTR receive_done(rmt_channel_handle_t channel,
     }
     memcpy(g.cap, edata->received_symbols, n * sizeof(rmt_symbol_word_t));
 
-    if (rmt_receive(channel, g.rx_buf,
-                    RX_BUFFER_SYMBOLS * sizeof(rmt_symbol_word_t),
-                    &g_rx_config) != ESP_OK) {
-        esp_rom_printf("J1850 VPW: receiver would not re-arm\n");
-    }
+    esp_err_t rearm = rmt_receive(channel, g.rx_buf,
+                                  RX_BUFFER_SYMBOLS * sizeof(rmt_symbol_word_t),
+                                  &g_rx_config);
 
     j1850_vpw_decode(g.cap, n, &rx);
     g.cap_len = (uint16_t)n;
@@ -579,6 +578,14 @@ static bool IRAM_ATTR receive_done(rmt_channel_handle_t channel,
          * which is what a bus trace and a manufacturer specific error check
          * both need. bus.h, BUS_P_CHECKSUM_RX. */
         queue_frame(&rx, BUS_RX_BAD_CHECKSUM, entry_us, &woken);
+    }
+
+    /* The gap follows the current capture. Number its loss after the frame
+     * so the queue and the final loss indication stay in wire order. */
+    if (rearm != ESP_OK) {
+        bus_rx_lost(&g.rx_epoch, bus_rx_next(&g.rx_epoch));
+        bus_notify_from_isr(&listener, &woken);
+        esp_rom_printf("J1850 VPW: receiver would not re-arm\n");
     }
 
     {
@@ -1136,7 +1143,7 @@ static int j1850_vpw_tx_controlled(const bus_msg_t *msg, uint32_t flags,
     size_t n;
     int rc;
 
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         return BUS_ERR_NOT_READY;
     }
     if (!data || len == 0) {
@@ -1164,7 +1171,7 @@ static int j1850_vpw_tx_controlled(const bus_msg_t *msg, uint32_t flags,
 
     /* Re-read under the lock: close() may have taken the bus down while this
      * call was waiting for it, and everything below touches the peripheral. */
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         xSemaphoreGive(g.tx_lock);
         return BUS_ERR_NOT_READY;
     }
@@ -1309,7 +1316,7 @@ int j1850_vpw_force_collision(const uint8_t *data, size_t len) {
     size_t n;
     int rc;
 
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         return BUS_ERR_NOT_READY;
     }
     if (!data || len == 0 || len > J1850_VPW_MAX_FRAME - 1u) {
@@ -1323,7 +1330,7 @@ int j1850_vpw_force_collision(const uint8_t *data, size_t len) {
     if (xSemaphoreTake(g.tx_lock, portMAX_DELAY) != pdTRUE) {
         return BUS_ERR_NOT_READY;
     }
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         xSemaphoreGive(g.tx_lock);
         return BUS_ERR_NOT_READY;
     }
@@ -1375,8 +1382,7 @@ int j1850_vpw_force_collision(const uint8_t *data, size_t len) {
 static esp_err_t j1850_vpw_close(void);
 
 static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
-    /* Fixed 10.4 kbit/s. */
-    (void)cfg;
+    bool listen_only = cfg && cfg->listen_only;
 
     rmt_tx_channel_config_t tx_cfg = {
         .gpio_num = PIN_J1850_TX_P,
@@ -1397,6 +1403,8 @@ static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
     rmt_copy_encoder_config_t copy_cfg = {};
 
     if (g.started) {
+        if (g.listen_only != listen_only)
+            return ESP_ERR_INVALID_STATE;
         ESP_LOGI(TAG, "already up");
         return ESP_OK;
     }
@@ -1406,6 +1414,7 @@ static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
 
     memset(&g, 0, sizeof(g));
     g.initialized = true;
+    g.listen_only = listen_only;
     g.mon.guard.stopping = true;
     g.retries = TX_DEFAULT_RETRIES;
     g.crc_tx = true;
@@ -1413,7 +1422,7 @@ static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
     g.loopback = false;
     /* On by default: it is a correctness fix, and a switch that defaults off
      * is a switch nothing ever exercises. bus.h, BUS_P_ARBITRATION. */
-    g.mon.enabled = true;
+    g.mon.enabled = !listen_only;
     /* Zero: deliver every frame. Collapsing retransmissions is a client's
      * choice, made through BUS_P_DUPLICATE_MS - see j1850_vpw.h. */
     g.dup_window_us = 0;
@@ -1422,15 +1431,22 @@ static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
     gpio_set_level(PIN_J1850_MODE, 0);
 
     g.rx_queue = xQueueCreate(RX_QUEUE_DEPTH, sizeof(struct rx_frame));
-    g.tx_lock = xSemaphoreCreateMutex();
-    g.echo_sem = xSemaphoreCreateBinary();
-    g.tx_done_sem = xSemaphoreCreateBinary();
     g.rx_buf = heap_caps_aligned_calloc(4, RX_BUFFER_SYMBOLS,
                                         sizeof(rmt_symbol_word_t),
                                         MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-    if (!g.rx_queue || !g.tx_lock || !g.echo_sem || !g.tx_done_sem ||
-        !g.rx_buf) {
+    if (!g.rx_queue || !g.rx_buf) {
         ESP_LOGE(TAG, "out of memory bringing the bus up");
+        goto fail;
+    }
+
+    /* Keep both TX pins parked. The contention monitor only runs during TX. */
+    if (listen_only)
+        goto receive;
+    g.tx_lock = xSemaphoreCreateMutex();
+    g.echo_sem = xSemaphoreCreateBinary();
+    g.tx_done_sem = xSemaphoreCreateBinary();
+    if (!g.tx_lock || !g.echo_sem || !g.tx_done_sem) {
+        ESP_LOGE(TAG, "out of memory bringing the transmitter up");
         goto fail;
     }
 
@@ -1501,6 +1517,7 @@ static esp_err_t j1850_vpw_open(const bus_cfg_t *cfg) {
         }
     }
 
+receive:
     if (rmt_new_rx_channel(&rx_cfg, &g.rx_chan) != ESP_OK ||
         rmt_rx_register_event_callbacks(g.rx_chan, &rx_cbs, NULL) != ESP_OK ||
         j1850_rmt_enable(g.rx_chan, &g.rx_enabled) != ESP_OK ||
@@ -1647,6 +1664,8 @@ static int j1850_vpw_set_param(bus_param_t p, uint32_t value) {
         return 0;
 
     case BUS_P_ARBITRATION:
+        if (value && g.listen_only)
+            return BUS_ERR_NOT_READY;
         g.mon.enabled = value != 0;
         return 0;
 

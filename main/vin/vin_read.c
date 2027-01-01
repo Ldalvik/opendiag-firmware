@@ -3,9 +3,11 @@
 
 #include <string.h>
 #include "esp_timer.h"
+#include "board_features.h"
 #include "honda_can.h"
 #include "honda_kline.h"
 #include "obd_can.h"
+#include "obd_j1850.h"
 #include "obd_kline.h"
 #include "vif.h"
 
@@ -26,9 +28,16 @@ static bool poll(void *ctx) {
     return !scan->cancelled;
 }
 
-static vin_status_t read_can(const vin_owner_t *owner, vin_result_t *out) {
+static vin_status_t read_can_or_j1850(const vin_owner_t *owner,
+                                      vin_result_t *out) {
     vin_can_observation_t seen;
     vin_status_t status = vin_can_observe(owner, true, &seen);
+#if OPENDIAG_HAS_J1850
+    /* Only silence on both CAN rates permits a J1850 probe. A CAN ECU
+     * that does not answer Mode 09 or F190 still establishes the bus. */
+    if (status == VIN_ABSENT && owner->poll(owner->ctx))
+        return obd_j1850_read(owner, out);
+#endif
     if (status != VIN_OK)
         return status;
     if (seen.bitrate == 500000) {
@@ -61,7 +70,7 @@ vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out) {
     request.poll = poll;
     request.ctx = &scan;
     vin_result_t candidate = {0};
-    vin_status_t status = read_can(&request, &candidate);
+    vin_status_t status = read_can_or_j1850(&request, &candidate);
     /* Generic absence and HDS engine absence remain different results. */
     if (status == VIN_ABSENT && poll(&scan)) {
         status = honda_kline_read(&request, &candidate);

@@ -1,6 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "vin_can_harness.h"
 
+TEST(past_timestamps_keep_their_epoch_across_driver_clock_rollover) {
+    fake_clock_advance_ms(UINT32_MAX / 1000);
+    int64_t before = esp_timer_get_time();
+    fake_clock_advance_ms(1);
+    int64_t after = esp_timer_get_time();
+    TEST_ASSERT(before < UINT32_MAX && after > UINT32_MAX);
+    TEST_ASSERT(vin_can_at((uint32_t)before) == before);
+    TEST_ASSERT(vin_can_at((uint32_t)after) == after);
+}
+
 TEST(observation_tries_500_then_250_without_any_transmission) {
     vc_event(2, 0, 0x123, (uint8_t[8]){1});
     vin_can_observation_t seen;

@@ -53,7 +53,7 @@ typedef enum {
     VIF_OWNER_COUNT,
 } vif_owner_t;
 
-/** @brief Bus parameters. Only CAN has any; pass NULL for the byte buses. */
+/** @brief CAN settings and passive CAN/J1850 selection. NULL uses defaults. */
 typedef bus_cfg_t vif_bus_cfg_t;
 
 typedef enum {
@@ -296,7 +296,7 @@ const char *vif_bus_name(vif_bus_t bus);
 typedef struct {
     vif_bus_t bus;     /**< VIF_BUS_NONE when the group is idle. */
     uint32_t bitrate;  /**< CAN bit rate; 0 for the byte buses. */
-    bool listen_only;  /**< CAN opened without driving the bus. */
+    bool listen_only;  /**< CAN or J1850 opened without driving the bus. */
     vif_owner_t owner; /**< Only meaningful when the group is held. */
 } vif_bus_claim_t;
 

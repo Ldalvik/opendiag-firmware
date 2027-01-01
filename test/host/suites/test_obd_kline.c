@@ -51,7 +51,7 @@ static struct {
     unsigned count, next, due, opens, closes, fasts, slows, sends, barriers;
     unsigned cancel_at, abort_at, init_ms;
     bus_param_t last_param;
-    uint32_t last_value, frame_mode, sequence, tx_start, tx_end;
+    uint32_t last_value, frame_mode, sequence, tx_start, tx_end, last_rx;
     uint8_t kb1, kb2;
     bool held, live, silent_fast, silent_vin, single, long_header, kwp;
     bool scheduled, residual, foreign, cancelled_tx;
@@ -81,6 +81,9 @@ vif_bus_t vif_bus_current(vif_owner_t owner, vif_bus_t bus) {
     TEST_ASSERT_EQUAL_INT(VIF_OWNER_SHELL, owner);
     TEST_ASSERT_EQUAL_INT(VIF_BUS_KLINE, bus);
     return fake.held ? VIF_BUS_KLINE : VIF_BUS_NONE;
+}
+bool vif_bus_is_open(vif_owner_t owner, vif_bus_t bus) {
+    return vif_bus_current(owner, bus) == bus;
 }
 esp_err_t vif_bus_open(vif_owner_t owner, vif_bus_t bus,
                        const vif_bus_cfg_t *cfg) {
@@ -288,6 +291,7 @@ int vif_bus_recv(vif_owner_t owner, vif_bus_t bus, bus_msg_t *msg,
             msg->len = e->length;
             msg->sequence = ++fake.sequence;
             msg->timestamp_us = (uint32_t)esp_timer_get_time();
+            fake.last_rx = msg->timestamp_us;
             if (fake.sends && fake.fault == RECORD_STATUS)
                 msg->status = BUS_RX_BREAK;
             if (fake.sends && fake.fault == RECORD_LOSS)
@@ -312,6 +316,19 @@ static void run(vin_status_t expected) {
         TEST_ASSERT_EQUAL_STRING(good, out.text);
 }
 
+TEST(invalid_inputs_clear_the_result_without_opening_kline) {
+    const vin_owner_t *invalid[] = {NULL, &(vin_owner_t){.poll = poll},
+                                    &(vin_owner_t){.current = current}};
+    const vin_result_t empty = {0};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        vin_result_t out;
+        memset(&out, 0xa5, sizeof(out));
+        TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_read(invalid[i], &out));
+        TEST_ASSERT_EQUAL_MEM(&empty, &out, sizeof(out));
+    }
+    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_read(&owner, NULL));
+    TEST_ASSERT_EQUAL_INT(0, fake.opens);
+}
 TEST(fast_kwp_accepts_records_or_a_single_vin_and_never_runs_slow_init) {
     for (unsigned mode = 0; mode < 3; ++mode) {
         td_setup();
@@ -323,6 +340,9 @@ TEST(fast_kwp_accepts_records_or_a_single_vin_and_never_runs_slow_init) {
         TEST_ASSERT_EQUAL_INT(1, fake.sends);
         TEST_ASSERT_EQUAL_INT(1, fake.closes);
         TEST_ASSERT(fake.barriers >= 3);
+        /* P3 starts with the final VIN record, including a single KWP reply. */
+        uint32_t elapsed = (uint32_t)esp_timer_get_time() - fake.last_rx;
+        TEST_ASSERT(elapsed >= 5000000 && elapsed < 5002000);
     }
 }
 TEST(only_a_silent_fast_wake_permits_a_fresh_slow_iso_or_kwp_session) {
@@ -339,6 +359,15 @@ TEST(only_a_silent_fast_wake_permits_a_fresh_slow_iso_or_kwp_session) {
         TEST_ASSERT_EQUAL_INT(1, fake.slows);
         TEST_ASSERT_EQUAL_INT(1, fake.sends);
     }
+}
+TEST(five_baud_fallback_inherits_the_original_reader_deadline) {
+    fake.silent_fast = true;
+    fake.init_ms = 30000;
+    run(VIN_TIMEOUT);
+    TEST_ASSERT_EQUAL_INT(1, fake.fasts);
+    TEST_ASSERT_EQUAL_INT(1, fake.slows);
+    TEST_ASSERT_EQUAL_INT(0, fake.sends);
+    TEST_ASSERT_EQUAL_INT(2, fake.closes);
 }
 TEST(fast_rejection_invalid_keys_and_partial_traffic_never_permit_slow) {
     const enum fault faults[] = {FAST_NEGATIVE, FAST_BAD_KEY, FAST_BAD_SOURCE,

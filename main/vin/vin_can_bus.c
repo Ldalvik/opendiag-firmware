@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "can_bus.h"
+#include "vin_time.h"
 
 #define OWNER VIF_OWNER_SHELL
 #define BUS VIF_BUS_CAN
@@ -41,10 +42,7 @@ vin_status_t vin_can_failure(vin_can_bus_t *s, vin_status_t status) {
     return can_bus_aux() ? VIN_CANCELLED : status;
 }
 
-int64_t vin_can_at(uint32_t stamp) {
-    int64_t now = esp_timer_get_time();
-    return now - ((uint32_t)now - stamp);
-}
+int64_t vin_can_at(uint32_t stamp) { return vin_time_at(stamp); }
 
 vin_status_t vin_can_close(vin_can_bus_t *s, vin_status_t status) {
     if (s->claimed) {

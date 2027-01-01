@@ -192,6 +192,7 @@ struct rx_frame {
 static struct {
     _Atomic bool started;
     bool initialized;
+    bool listen_only;
     bool tx_enabled;
     bool rx_enabled;
     j1850_callback_guard_t rx_guard;
@@ -664,11 +665,9 @@ static bool IRAM_ATTR receive_done(rmt_channel_handle_t channel,
     }
     memcpy(g.cap, edata->received_symbols, n * sizeof(rmt_symbol_word_t));
 
-    if (rmt_receive(channel, g.rx_buf,
-                    RX_BUFFER_SYMBOLS * sizeof(rmt_symbol_word_t),
-                    &g_rx_config) != ESP_OK) {
-        esp_rom_printf("J1850 PWM: receiver would not re-arm\n");
-    }
+    esp_err_t rearm = rmt_receive(channel, g.rx_buf,
+                                  RX_BUFFER_SYMBOLS * sizeof(rmt_symbol_word_t),
+                                  &g_rx_config);
 
     /* Off the deadline now. The full decoder is what the caller's frames come
      * from and what the error counters mean: it validates every pulse width
@@ -737,6 +736,14 @@ static bool IRAM_ATTR receive_done(rmt_channel_handle_t channel,
         /* Restarted on every copy, so a module making three attempts has all
          * three collapsed rather than the last one leaking through. */
         g.last_frame_cycle = isr_cycle;
+    }
+
+    /* The gap follows the current capture. Number its loss after the frame
+     * so the queue and the final loss indication stay in wire order. */
+    if (rearm != ESP_OK) {
+        bus_rx_lost(&g.rx_epoch, bus_rx_next(&g.rx_epoch));
+        bus_notify_from_isr(&listener, &woken);
+        esp_rom_printf("J1850 PWM: receiver would not re-arm\n");
     }
 
     {
@@ -1062,7 +1069,7 @@ static int j1850_pwm_tx_controlled(const bus_msg_t *msg, uint32_t flags,
     size_t n;
     int rc;
 
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         return BUS_ERR_NOT_READY;
     }
     if (!data || len == 0) {
@@ -1094,7 +1101,7 @@ static int j1850_pwm_tx_controlled(const bus_msg_t *msg, uint32_t flags,
 
     /* Re-read under the lock: close() may have taken the bus down while this
      * call was waiting for it, and everything below touches the peripheral. */
-    if (!g.started) {
+    if (!j1850_can_transmit(g.started, g.listen_only)) {
         xSemaphoreGive(g.tx_lock);
         return BUS_ERR_NOT_READY;
     }
@@ -1222,7 +1229,7 @@ static int j1850_pwm_rx(bus_msg_t *msg, TickType_t xTicksToWait) {
 static esp_err_t j1850_pwm_close(void);
 
 static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
-    (void)cfg;
+    bool listen_only = cfg && cfg->listen_only;
 
     rmt_tx_channel_config_t tx_cfg = {
         .gpio_num = PIN_J1850_TX_P,
@@ -1247,6 +1254,8 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
     rmt_copy_encoder_config_t copy_cfg = {};
 
     if (g.started) {
+        if (g.listen_only != listen_only)
+            return ESP_ERR_INVALID_STATE;
         ESP_LOGI(TAG, "already up");
         return ESP_OK;
     }
@@ -1256,6 +1265,7 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
 
     memset(&g, 0, sizeof(g));
     g.initialized = true;
+    g.listen_only = listen_only;
     j1850_pwm_ifr_cfg_default(&g.ifr);
     g.retries = TX_DEFAULT_RETRIES;
     g.crc_tx = true;
@@ -1270,13 +1280,19 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
     gpio_set_level(PIN_J1850_MODE, 1);
 
     g.rx_queue = xQueueCreate(RX_QUEUE_DEPTH, sizeof(struct rx_frame));
-    g.tx_lock = xSemaphoreCreateMutex();
     g.rx_buf = heap_caps_aligned_calloc(4, RX_BUFFER_SYMBOLS,
                                         sizeof(rmt_symbol_word_t),
                                         MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-    if (!g.rx_queue || !g.tx_lock || !g.rx_buf) {
+    if (!g.rx_queue || !g.rx_buf) {
         ESP_LOGE(TAG, "out of memory bringing the bus up");
         goto fail;
+    }
+
+    /* Leave the TX pins parked and the IFR edge interrupts unarmed from
+     * the first received frame. Disabling IFR after open would be too late. */
+    if (listen_only) {
+        g.ifr.enabled = false;
+        goto receive;
     }
 
     /*
@@ -1291,7 +1307,8 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
      * console down with it, so the reason is lost as well. Refusing the open
      * and saying why leaves the device answerable.
      */
-    if (rmt_new_tx_channel(&tx_cfg, &g.tx_chan) != ESP_OK ||
+    g.tx_lock = xSemaphoreCreateMutex();
+    if (!g.tx_lock || rmt_new_tx_channel(&tx_cfg, &g.tx_chan) != ESP_OK ||
         rmt_new_copy_encoder(&copy_cfg, &g.copy_encoder) != ESP_OK ||
         j1850_rmt_enable(g.tx_chan, &g.tx_enabled) != ESP_OK) {
         ESP_LOGE(TAG, "could not bring the transmitter up");
@@ -1315,6 +1332,7 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
     g.tx_func_sel[0] = REG_READ(GPIO_FUNC_OUT_SEL(PIN_J1850_TX_P));
     g.tx_func_sel[1] = REG_READ(GPIO_FUNC_OUT_SEL(PIN_J1850_TX_N));
 
+receive:
     if (rmt_new_rx_channel(&rx_cfg, &g.rx_chan) != ESP_OK ||
         rmt_rx_register_event_callbacks(g.rx_chan, &rx_cbs, NULL) != ESP_OK ||
         j1850_rmt_enable(g.rx_chan, &g.rx_enabled) != ESP_OK ||
@@ -1325,7 +1343,7 @@ static esp_err_t j1850_pwm_open(const bus_cfg_t *cfg) {
         goto fail;
     }
 
-    if (edge_clock_open() != ESP_OK) {
+    if (!listen_only && edge_clock_open() != ESP_OK) {
         ESP_LOGE(TAG, "could not bring the edge clock up");
         goto fail;
     }
@@ -1362,9 +1380,11 @@ static esp_err_t j1850_pwm_close(void) {
         if (err != ESP_OK)
             goto out;
     }
-    err = edge_clock_close();
-    if (err != ESP_OK)
-        goto out;
+    if (!g.listen_only) {
+        err = edge_clock_close();
+        if (err != ESP_OK)
+            goto out;
+    }
     err = j1850_callbacks_stop(&g.rx_guard);
     if (err != ESP_OK)
         goto out;
@@ -1444,6 +1464,8 @@ static int j1850_pwm_set_param_locked(bus_param_t p, uint32_t value) {
         return value == BUS_NORMAL ? 0 : BUS_ERR_UNSUPPORTED;
 
     case BUS_P_IFR_ENABLED:
+        if (value && !j1850_can_transmit(g.started, g.listen_only))
+            return BUS_ERR_NOT_READY;
         __atomic_store_n(&g.ifr.enabled, value != 0, __ATOMIC_RELEASE);
         return 0;
 

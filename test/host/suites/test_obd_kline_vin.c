@@ -31,9 +31,9 @@ static size_t record(uint8_t *out, bool kwp, bool long_header, unsigned index) {
 
 TEST(iso_and_kwp_require_five_ordered_checksummed_records) {
     for (unsigned mode = 0; mode < 3; ++mode) {
-        obd_kline_vin_t vin = {0};
+        obd_vin_records_t vin = {0};
         vin_result_t out;
-        TEST_ASSERT_EQUAL_INT(VIN_ABSENT, obd_kline_vin_finish(&vin, &out));
+        TEST_ASSERT_EQUAL_INT(VIN_ABSENT, obd_vin_finish(&vin, &out));
         for (unsigned i = 1; i <= 5; ++i) {
             uint8_t bytes[25];
             size_t n = record(bytes, mode != 0, mode == 2, i);
@@ -41,7 +41,7 @@ TEST(iso_and_kwp_require_five_ordered_checksummed_records) {
                 VIN_OK, obd_kline_vin_feed(&vin, mode != 0, bytes, n));
             TEST_ASSERT_EQUAL_INT(i == 5, vin.complete);
             TEST_ASSERT_EQUAL_INT(i == 5 ? VIN_OK : VIN_INVALID,
-                                  obd_kline_vin_finish(&vin, &out));
+                                  obd_vin_finish(&vin, &out));
         }
         TEST_ASSERT_EQUAL_STRING(good, out.text);
     }
@@ -53,10 +53,10 @@ TEST(kwp_can_return_one_full_vin_with_short_or_long_header) {
     for (unsigned long_header = 0; long_header < 2; ++long_header) {
         uint8_t bytes[25];
         size_t n = frame(bytes, true, long_header, pdu, sizeof(pdu));
-        obd_kline_vin_t vin = {0};
+        obd_vin_records_t vin = {0};
         TEST_ASSERT_EQUAL_INT(VIN_OK, obd_kline_vin_feed(&vin, true, bytes, n));
         vin_result_t out;
-        TEST_ASSERT_EQUAL_INT(VIN_OK, obd_kline_vin_finish(&vin, &out));
+        TEST_ASSERT_EQUAL_INT(VIN_OK, obd_vin_finish(&vin, &out));
         TEST_ASSERT_EQUAL_STRING(good, out.text);
         TEST_ASSERT_EQUAL_INT(VIN_CONFLICT,
                               obd_kline_vin_feed(&vin, true, bytes, n));
@@ -84,7 +84,7 @@ TEST(record_headers_padding_source_pid_and_checksum_are_all_checked) {
             bytes[n - 1] ^= 1;
         if (fault == 7)
             --n;
-        obd_kline_vin_t vin = {0};
+        obd_vin_records_t vin = {0};
         TEST_ASSERT_EQUAL_INT(fault == 2 ? VIN_CONFLICT : VIN_INVALID,
                               obd_kline_vin_feed(&vin, false, bytes, n));
     }
@@ -92,7 +92,7 @@ TEST(record_headers_padding_source_pid_and_checksum_are_all_checked) {
 
 TEST(duplicate_and_out_of_order_records_cannot_supply_a_vin) {
     uint8_t bytes[25];
-    obd_kline_vin_t vin = {0};
+    obd_vin_records_t vin = {0};
     size_t n = record(bytes, false, false, 2);
     TEST_ASSERT_EQUAL_INT(VIN_INVALID,
                           obd_kline_vin_feed(&vin, false, bytes, n));
@@ -104,13 +104,13 @@ TEST(duplicate_and_out_of_order_records_cannot_supply_a_vin) {
     TEST_ASSERT_EQUAL_INT(VIN_INVALID,
                           obd_kline_vin_feed(&vin, false, bytes, n));
     vin_result_t out;
-    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_vin_finish(&vin, &out));
+    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_vin_finish(&vin, &out));
     TEST_ASSERT_EQUAL_INT(0, out.text[0]);
 }
 
 TEST(negative_replies_and_bad_vin_digits_never_publish) {
     uint8_t bytes[25], pdu[20] = {0x49, 2, 1};
-    obd_kline_vin_t vin = {0};
+    obd_vin_records_t vin = {0};
     size_t n = frame(bytes, true, false, (uint8_t[]){0x7f, 9, 0x78}, 3);
     TEST_ASSERT_EQUAL_INT(VIN_UNAVAILABLE,
                           obd_kline_vin_feed(&vin, true, bytes, n));
@@ -119,12 +119,11 @@ TEST(negative_replies_and_bad_vin_digits_never_publish) {
     n = frame(bytes, true, false, pdu, sizeof(pdu));
     TEST_ASSERT_EQUAL_INT(VIN_OK, obd_kline_vin_feed(&vin, true, bytes, n));
     vin_result_t out;
-    TEST_ASSERT_EQUAL_INT(VIN_NEEDS_CORRECTION,
-                          obd_kline_vin_finish(&vin, &out));
+    TEST_ASSERT_EQUAL_INT(VIN_NEEDS_CORRECTION, obd_vin_finish(&vin, &out));
     TEST_ASSERT_EQUAL_INT(0, out.text[0]);
     TEST_ASSERT_EQUAL_INT(VIN_INVALID,
                           obd_kline_vin_feed(NULL, true, bytes, n));
     TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_vin_feed(&vin, true, NULL, n));
-    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_vin_finish(NULL, &out));
-    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_kline_vin_finish(&vin, NULL));
+    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_vin_finish(NULL, &out));
+    TEST_ASSERT_EQUAL_INT(VIN_INVALID, obd_vin_finish(&vin, NULL));
 }

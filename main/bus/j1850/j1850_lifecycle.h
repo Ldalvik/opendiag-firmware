@@ -7,6 +7,12 @@
 #include "driver/gptimer.h"
 #include "driver/rmt_tx.h"
 
+/* A passive open starts RX without allocating any transmitter resources.
+ * Apply the same policy to normal sends, test transmissions and PWM IFR. */
+static inline bool j1850_can_transmit(bool started, bool listen_only) {
+    return started && !listen_only;
+}
+
 typedef struct {
     bool stopping;
     uint32_t active;

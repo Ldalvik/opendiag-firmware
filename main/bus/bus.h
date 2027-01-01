@@ -10,14 +10,13 @@
 /**
  * @brief What a bus needs before its peripheral can start.
  *
- * Only CAN has anything here: the TWAI controller takes its bit rate at
- * install time and cannot be retimed while up. The byte buses ignore it and
- * are configured after open(), through set_param() and ioctl().
+ * TWAI needs its bit rate at install time. CAN and J1850 must know whether
+ * to stay passive before they can acknowledge the first incoming frame.
  */
 typedef struct {
     uint32_t bitrate;     /* Bits per second. */
     bool manual_recovery; /* CAN bus-off recovery requires BUS_ON (J2534). */
-    bool listen_only;     /* CAN: never drive the bus (no ACK, error frames). */
+    bool listen_only;     /* CAN and J1850: no TX, ACK, error frames or IFR. */
     bool single_shot;     /* CAN: do not retry a failed transmission. */
 } bus_cfg_t;
 
