@@ -302,6 +302,8 @@ typedef enum {
 
     /* Private Honda K-Line identification operation. See kline_honda.h. */
     BUS_IOCTL_KLINE_HONDA,
+    /* Private, guarded ISO 9141/KWP OBD discovery. See kline_obd.h. */
+    BUS_IOCTL_KLINE_OBD,
 } bus_ioctl_t;
 
 /** Longest message a periodic transmission may carry. The ELM327's AT WM

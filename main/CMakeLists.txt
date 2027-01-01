@@ -7,6 +7,8 @@ idf_component_register(SRCS main.c
                             vin/obd_can_vin.c
                             vin/uds_can_vin.c
                             vin/obd_can.c
+                            vin/obd_kline_vin.c
+                            vin/obd_kline.c
                             vin/honda_vin.c
                             vin/honda_kline.c
                             vin/honda_can_vin.c

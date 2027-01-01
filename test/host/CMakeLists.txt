@@ -122,6 +122,8 @@ set(SUITES
     test_obd_can
     test_uds_can_vin
     test_uds_can
+    test_obd_kline_vin
+    test_obd_kline
     test_isotp
     test_bus_params
     test_elm327_at
@@ -205,6 +207,9 @@ set(test_obd_can_FW ${test_obd_can_vin_FW} ${FW_DIR}/vin/uds_can_vin.c ${FW_DIR}
     ${FW_DIR}/vin/vin_can_bus.c ${FW_DIR}/frontend/isotp.c)
 set(test_uds_can_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/uds_can_vin.c)
 set(test_uds_can_FW ${test_obd_can_FW})
+set(test_obd_kline_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/obd_kline_vin.c
+    ${FW_DIR}/bus/kline/kline_codec.c)
+set(test_obd_kline_FW ${test_obd_kline_vin_FW} ${FW_DIR}/vin/obd_kline.c)
 set(test_kline_driver_FW ${FW_DIR}/bus/kline/kline_codec.c ${FW_DIR}/bus/bus.c
     ${FW_DIR}/util/utility.c driver_stubs/driver_rtos.c)
 set(test_j1850_lifecycle_FW ${FW_DIR}/bus/j1850/j1850_lifecycle.c)

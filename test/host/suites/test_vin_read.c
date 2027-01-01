@@ -4,6 +4,7 @@
 #include "honda_can.h"
 #include "honda_kline.h"
 #include "obd_can.h"
+#include "obd_kline.h"
 #include "td_test.h"
 #include "vif.h"
 
@@ -13,6 +14,8 @@ static vin_status_t observe_status, obd_status, uds_status;
 static unsigned observe_calls, obd_calls, uds_calls, bitrate;
 static vin_status_t can_status, kline_status;
 static unsigned can_calls, kline_calls, elapsed;
+static unsigned obd_kline_calls;
+static vin_status_t obd_kline_status;
 
 void td_setup(void) {
     fake_clock_reset();
@@ -28,6 +31,8 @@ void td_setup(void) {
     abort_obd = abort_uds = false;
     can_status = VIN_NO_ENGINE;
     kline_status = VIN_OK;
+    obd_kline_calls = 0;
+    obd_kline_status = VIN_ABSENT;
 }
 static bool current(uint32_t generation) { return live && generation == 12; }
 static bool poll(void *ctx) { return live; }
@@ -92,6 +97,40 @@ vin_status_t honda_kline_read(const vin_owner_t *request, vin_result_t *out) {
     if (abort_kline)
         abort_pending = true;
     return kline_status;
+}
+
+vin_status_t obd_kline_read(const vin_owner_t *request, vin_result_t *out) {
+    ++obd_kline_calls;
+    TEST_ASSERT_EQUAL_INT(1, kline_calls);
+    TEST_ASSERT_EQUAL_INT(VIN_NO_ENGINE, kline_status);
+    TEST_ASSERT_TRUE(request->poll(request->ctx));
+    memcpy(out->text, "1HGEJ6622TA000001", 18);
+    return obd_kline_status;
+}
+
+TEST(generic_kline_is_only_after_a_clean_honda_engine_miss) {
+    kline_status = VIN_NO_ENGINE;
+    obd_kline_status = VIN_OK;
+    vin_result_t out;
+    TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(1, obd_kline_calls);
+    TEST_ASSERT_EQUAL_STRING("1HGEJ6622TA000001", out.text);
+    const vin_status_t terminal[] = {
+        VIN_OK,      VIN_MISSING,          VIN_UNAVAILABLE,
+        VIN_INVALID, VIN_NEEDS_CORRECTION, VIN_IO_ERROR,
+        VIN_BUSY,    VIN_CANCELLED,        VIN_CONFLICT,
+        VIN_TIMEOUT, VIN_UNRESOLVED,       VIN_ABSENT};
+    for (unsigned i = 0; i < sizeof(terminal) / sizeof(terminal[0]); ++i) {
+        td_setup();
+        kline_status = terminal[i];
+        TEST_ASSERT_EQUAL_INT(kline_status, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(0, obd_kline_calls);
+    }
+    td_setup();
+    kline_status = VIN_NO_ENGINE;
+    abort_kline = true;
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, obd_kline_calls);
 }
 
 TEST(pending_vif_recovery_cancels_before_open_or_at_either_reader) {

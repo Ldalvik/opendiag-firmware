@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "driver_rtos.h"
 #include "fake_clock.h"
+#include "fake_gpio.h"
 #include "kline.c"
 #include "td_test.h"
 
@@ -1392,5 +1393,294 @@ TEST(kline_uart_overflow_blocks_repeat_admission_without_a_later_response) {
     TEST_ASSERT_EQUAL_INT(0, kline_rx(&message, 0));
     TEST_ASSERT_EQUAL_INT(BUS_RX_BUFFER_OVERFLOW, message.status);
     TEST_ASSERT_EQUAL_INT(1, message.sequence);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static bool obd_test_live;
+static int64_t obd_test_cancel_us;
+static bool obd_test_current(uint32_t generation) {
+    return obd_test_live && generation == 7 &&
+           (!obd_test_cancel_us || now_us() < obd_test_cancel_us);
+}
+static bool obd_test_poll(void *ctx) { return obd_test_current(7); }
+
+static void obd_test_arm(bool fast) {
+    fake_gpio_reset();
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    g.cfg.k_line_only = false;
+    g.cfg.checksum_rx = true;
+    g.cfg.checksum_tx = false;
+    g.cfg.frame_mode =
+        fast ? BUS_KLINE_FRAME_ISO14230 : BUS_KLINE_FRAME_ISO9141;
+    obd_test_live = true;
+    obd_test_cancel_us = 0;
+    g.obd.enabled = false;
+    g.obd.generation = 7;
+    g.obd.current = obd_test_current;
+    g.obd.deadline = now_us() + 60000000;
+    g.obd_call.operation = fast ? KLINE_OBD_FAST : KLINE_OBD_SLOW;
+    g.obd_call.generation = 7;
+    g.obd_call.current = obd_test_current;
+    g.obd_call.deadline_us = g.obd.deadline;
+}
+
+TEST(obd_fast_start_confirms_one_exact_frame_and_preserves_the_ecu_reply) {
+    const uint8_t reply[] = {0x83, 0xf1, 0x10, 0xc1, 0xe9, 0x8f, 0xbd};
+    TEST_ASSERT_TRUE(kline_frame_ok(reply, sizeof(reply)));
+    obd_test_arm(true);
+    init_test_echo = true;
+    init_test_request_len = 5;
+    init_test_reply = reply;
+    init_test_reply_len = sizeof(reply);
+    TEST_ASSERT_EQUAL_INT(0, obd_operation());
+    TEST_ASSERT_EQUAL_INT(5, init_test_sent_len);
+    TEST_ASSERT_EQUAL_MEM("\xc1\x33\xf1\x81\x66", init_test_sent, 5);
+    TEST_ASSERT_EQUAL_INT((uint32_t)g.tx_end_us, g.obd_call.tx_end_us);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, obd_empty(0));
+    uint8_t bytes[16];
+    bus_msg_t msg;
+    bus_msg_init(&msg, bytes, sizeof(bytes));
+    TEST_ASSERT_EQUAL_INT(sizeof(reply), kline_rx(&msg, 0));
+    TEST_ASSERT_EQUAL_MEM(reply, bytes, sizeof(reply));
+    TEST_ASSERT_EQUAL_INT(0, obd_empty(msg.sequence));
+
+    /* A late ECU reply changes the receive sequence before Mode 09. */
+    stage_uart_reply(reply, sizeof(reply));
+    bus_tx_control_t control;
+    bus_tx_prepare(&control, msg.sequence);
+    control.check_rx = true;
+    g.active_control = &control;
+    const uint8_t request[] = {0xc2, 0x33, 0xf1, 9, 2, 0xf1};
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING,
+                          tx_message(request, sizeof(request), true,
+                                     BUS_TX_CHECK_RX | BUS_TX_NO_CHECKSUM));
+    g.active_control = NULL;
+    TEST_ASSERT_EQUAL_INT(5, uart_tx_count);
+}
+
+TEST(obd_only_its_own_pulse_errors_are_ignored_and_loss_still_blocks_tx) {
+    for (unsigned lost = 0; lost < 2; ++lost) {
+        if (lost) {
+            td_teardown();
+            td_setup();
+        }
+        obd_test_arm(true);
+        init_test_echo = true;
+        init_test_request_len = 5;
+        pulse_uart_event = lost ? UART_FIFO_OVF : UART_FRAME_ERR;
+        int rc = obd_operation();
+        if (lost) {
+            TEST_ASSERT_TRUE(rc != 0);
+            TEST_ASSERT_EQUAL_INT(0, init_test_sent_len);
+        } else {
+            TEST_ASSERT_EQUAL_INT(0, rc);
+            TEST_ASSERT_FALSE(g.obd.fault);
+            TEST_ASSERT_EQUAL_INT(5, init_test_sent_len);
+        }
+    }
+}
+
+TEST(obd_uart_partial_checksum_and_faults_cannot_become_clean_empty) {
+    obd_test_arm(true);
+    g.obd.enabled = true;
+    stage_uart_reply((uint8_t[]){0x83, 0xf1}, 2);
+    TEST_ASSERT_TRUE(obd_empty(0) != 0);
+    TEST_ASSERT_EQUAL_INT(2, g.asm_len);
+    g.asm_len = 0;
+    stage_uart_reply((uint8_t[]){0x81, 0xf1, 0x10, 0x49, 0}, 5);
+    TEST_ASSERT_TRUE(obd_empty(0) != 0);
+    TEST_ASSERT_TRUE(g.obd.fault);
+}
+
+TEST(obd_checks_for_input_at_the_wake_boundary_before_driving_the_line) {
+    obd_test_arm(true);
+    g.obd.enabled = true;
+    stage_uart_reply((uint8_t[]){0x83}, 1);
+    capture_edges = true;
+    TEST_ASSERT_TRUE(init_fast(&g.req_init) != 0);
+    TEST_ASSERT_EQUAL_INT(0, edge_count);
+}
+
+TEST(obd_a_low_rx_line_is_not_an_idle_bus) {
+    obd_test_arm(false);
+    g.obd.enabled = true;
+    fake_gpio_set_level(PIN_KLINE_RX, 0);
+    TEST_ASSERT_TRUE(obd_empty(0) != 0);
+}
+
+TEST(obd_a_new_claim_cannot_inherit_unread_uart_bytes) {
+    obd_test_arm(true);
+    stage_uart_reply((uint8_t[]){0x83}, 1);
+    TEST_ASSERT_TRUE(uart_receive(0));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_close());
+    obd_test_arm(false);
+    g.obd.enabled = true;
+    TEST_ASSERT_EQUAL_INT(0, obd_empty(0));
+}
+
+static unsigned obd_uart_reads;
+static void obd_late_break(TickType_t wait) {
+    if (++obd_uart_reads == 2) {
+        uart_event_t event = {.type = UART_BREAK};
+        TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueSend(uart_queue, &event, 0));
+    }
+}
+
+TEST(obd_checks_faults_delivered_during_the_final_uart_read) {
+    obd_test_arm(true);
+    g.obd.enabled = true;
+    obd_uart_reads = 0;
+    uart_read_hook = obd_late_break;
+    TEST_ASSERT_TRUE(obd_empty(0) != 0);
+}
+
+TEST(obd_guarded_wake_observes_preexisting_traffic_and_cancellation) {
+    obd_test_arm(true);
+    stage_uart_reply((uint8_t[]){0x81, 0xf1}, 2);
+    TEST_ASSERT_TRUE(obd_operation() != 0);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+    td_teardown();
+    td_setup();
+    obd_test_arm(false);
+    capture_edges = true;
+    obd_test_cancel_us = now_us() + 350000;
+    TEST_ASSERT_TRUE(obd_operation() != 0);
+    capture_edges = false;
+    TEST_ASSERT(edge_count < 21);
+    TEST_ASSERT_EQUAL_INT(0, l_line_level);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static unsigned obd_handshake_stage;
+static int obd_handshake_fault;
+static uint8_t obd_key1, obd_key2;
+static int64_t obd_handshake_due;
+
+static uint32_t obd_sync_edges(void) {
+    fake_clock_advance_ms(10);
+    int64_t first = now_us();
+    for (unsigned i = 0; i < 10; ++i)
+        g.sync_edge_us[i] = (uint32_t)first + i * 96;
+    g.sync_edge_count = 10;
+    if (obd_handshake_fault == 5)
+        g.sync_edge_us[g.sync_edge_count++] = (uint32_t)first + 950;
+    obd_handshake_due = first + 960 + 6000;
+    obd_handshake_stage = 1;
+    fake_clock_advance_ms(1);
+    if (obd_handshake_fault == 4) {
+        uart_rx_data[uart_rx_len++] = 0x12; /* Not the sync word. */
+    }
+    return 1;
+}
+
+static void obd_handshake_read(TickType_t wait) {
+    if (!obd_handshake_stage || obd_handshake_stage == 3 ||
+        obd_handshake_stage >= 5)
+        return;
+    if (now_us() < obd_handshake_due) {
+        if (wait)
+            fake_clock_advance_ms(1);
+        return;
+    }
+    uint8_t byte;
+    if (obd_handshake_stage == 1) {
+        byte = obd_key1;
+        obd_handshake_stage = 2;
+        obd_handshake_due = now_us() + 5000;
+    } else if (obd_handshake_stage == 2) {
+        byte = obd_key2;
+        obd_handshake_stage = 3;
+    } else {
+        if (obd_handshake_fault == 2)
+            return; /* Inverted address never arrives. */
+        byte = obd_handshake_fault == 1 ? 0xcd : 0xcc;
+        if (obd_handshake_fault == 6)
+            fake_clock_advance_ms(45); /* Read completed beyond W4. */
+        obd_handshake_stage = 5;
+    }
+    uart_rx_data[uart_rx_len++] = byte;
+}
+
+static void obd_inverse_written(void) {
+    TEST_ASSERT_EQUAL_INT(1, uart_tx_count);
+    TEST_ASSERT_EQUAL_INT((uint8_t)~obd_key2, init_test_sent[0]);
+    obd_handshake_due = now_us() + 10000;
+    obd_handshake_stage = 4;
+}
+
+TEST(
+    obd_slow_initialization_requires_keys_echo_and_the_correct_inverted_address) {
+    for (unsigned fault = 0; fault < 7; ++fault) {
+        if (fault) {
+            td_teardown();
+            td_setup();
+        }
+        obd_test_arm(false);
+        obd_handshake_fault = fault;
+        obd_handshake_stage = 0;
+        obd_key1 = fault == 3 ? 0 : 8;
+        obd_key2 = 8;
+        driver_notify_take_hook = obd_sync_edges;
+        uart_read_hook = obd_handshake_read;
+        uart_write_hook = obd_inverse_written;
+        init_test_echo = true;
+        init_test_request_len = 1;
+        int rc = obd_operation();
+        if (fault) {
+            TEST_ASSERT_TRUE(rc != 0);
+            TEST_ASSERT_FALSE(g.link.connected);
+        } else {
+            TEST_ASSERT_EQUAL_INT(0, rc);
+            TEST_ASSERT_TRUE(g.link.connected);
+            TEST_ASSERT_EQUAL_INT(KLINE_VARIANT_ISO9141, g.link.variant);
+            TEST_ASSERT_EQUAL_INT(8, g.obd_call.keys[0]);
+            TEST_ASSERT_EQUAL_INT(8, g.obd_call.keys[1]);
+            TEST_ASSERT_EQUAL_INT(10417, g.obd_call.baud);
+        }
+    }
+}
+
+TEST(obd_timeout_never_retains_the_callers_poll_context_or_reuses_its_storage) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    g.cfg.k_line_only = false;
+    g.cfg.checksum_tx = false;
+    g.cfg.frame_mode = BUS_KLINE_FRAME_ISO14230;
+    obd_test_live = true;
+    obd_test_cancel_us = 0;
+    driver_exit_on_wait = false;
+    int borrowed;
+    kline_obd_call_t call = {.operation = KLINE_OBD_FAST,
+                             .generation = 7,
+                             .deadline_us = now_us() + 60000000,
+                             .current = obd_test_current,
+                             .poll = obd_test_poll,
+                             .ctx = &borrowed};
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_TIMEOUT, obd_ioctl(&call, &call));
+    TEST_ASSERT_NULL(g.obd_call.poll);
+    TEST_ASSERT_NULL(g.obd_call.ctx);
+    TEST_ASSERT_TRUE(g.obd.cancelled);
+    TEST_ASSERT_TRUE(g.command_timed_out);
+    call.generation = 99;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_NOT_READY, obd_ioctl(&call, &call));
+    TEST_ASSERT_EQUAL_INT(7, g.obd_call.generation);
+}
+
+TEST(obd_cannot_erase_a_bad_frame_processed_before_guard_admission) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    g.cfg.k_line_only = false;
+    g.cfg.checksum_tx = false;
+    g.cfg.frame_mode = BUS_KLINE_FRAME_ISO14230;
+    stage_uart_reply((uint8_t[]){0x81, 0xf1, 0x10, 0x49, 0}, 5);
+    kline_frame_t frame;
+    TEST_ASSERT_FALSE(rx_drain(&frame));
+    TEST_ASSERT_TRUE(g.obd.activity);
+    TEST_ASSERT_FALSE(g.obd.enabled);
+    obd_test_live = true;
+    obd_test_cancel_us = 0;
+    g.obd_call = (kline_obd_call_t){.operation = KLINE_OBD_FAST,
+                                    .generation = 7,
+                                    .deadline_us = now_us() + 60000000,
+                                    .current = obd_test_current};
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, obd_operation());
     TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
 }

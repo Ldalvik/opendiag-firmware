@@ -283,6 +283,10 @@ TEST(the_length_calculation_never_reads_past_what_it_was_given) {
 TEST(the_iso_9141_key_byte_pairs_are_recognised) {
     kline_keybytes_t k;
 
+    TEST_ASSERT_TRUE(kline_obd_keys(0x08, 0x08));
+    TEST_ASSERT_TRUE(kline_obd_keys(0x94, 0x94));
+    TEST_ASSERT_FALSE(kline_obd_keys(0x08, 0x94));
+
     TEST_ASSERT_TRUE(kline_decode_keybytes(0x08, 0x08, &k));
     TEST_ASSERT_EQUAL_INT(KLINE_VARIANT_ISO9141, k.variant);
     TEST_ASSERT_TRUE(k.parity_ok);
@@ -300,6 +304,8 @@ TEST(the_four_key_byte_sets_iso_14230_4_allows_are_kwp) {
     for (size_t i = 0; i < sizeof(caps); i++) {
         kline_keybytes_t k;
 
+        TEST_ASSERT_TRUE(kline_obd_keys(caps[i], 0x8F));
+        TEST_ASSERT_FALSE(kline_obd_keys(0x8F, caps[i]));
         TEST_ASSERT_TRUE(kline_decode_keybytes(caps[i], 0x8F, &k));
         TEST_ASSERT_EQUAL_INT(KLINE_VARIANT_KWP, k.variant);
         TEST_ASSERT_MSG(k.hdr_address, "cap %02X should allow addresses",
@@ -405,6 +411,7 @@ TEST(bad_parity_is_reported_without_rejecting_the_pair) {
     /* $E8 is $E9 with a bit knocked out: still a KWP shaped pair, but the
      * line is doing something it should not be. */
     TEST_ASSERT_TRUE(kline_decode_keybytes(0xE8, 0x8F, &k));
+    TEST_ASSERT_FALSE(kline_obd_keys(0xE8, 0x8F));
     TEST_ASSERT_EQUAL_INT(KLINE_VARIANT_KWP, k.variant);
     TEST_ASSERT_FALSE(k.parity_ok);
 }

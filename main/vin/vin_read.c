@@ -6,6 +6,7 @@
 #include "honda_can.h"
 #include "honda_kline.h"
 #include "obd_can.h"
+#include "obd_kline.h"
 #include "vif.h"
 
 typedef struct {
@@ -62,8 +63,11 @@ vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out) {
     vin_result_t candidate = {0};
     vin_status_t status = read_can(&request, &candidate);
     /* Generic absence and HDS engine absence remain different results. */
-    if (status == VIN_ABSENT && poll(&scan))
+    if (status == VIN_ABSENT && poll(&scan)) {
         status = honda_kline_read(&request, &candidate);
+        if (status == VIN_NO_ENGINE && poll(&scan))
+            status = obd_kline_read(&request, &candidate);
+    }
     if (!poll(&scan))
         return scan.expired ? VIN_TIMEOUT : VIN_CANCELLED;
     if (status == VIN_OK)

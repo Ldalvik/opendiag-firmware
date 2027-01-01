@@ -40,6 +40,7 @@
 #include "bus_tx.h"
 #include "kline.h"
 #include "kline_honda.h"
+#include "kline_obd.h"
 #include "pinout.h"
 #include "utility.h"
 #if OPENDIAG_HAS_KLINE
@@ -129,6 +130,7 @@ typedef enum {
     CMD_FAST_INIT,
     CMD_STOP_COMM,
     CMD_HONDA,
+    CMD_OBD,
 } kline_cmd_t;
 
 /**
@@ -251,6 +253,13 @@ static struct {
     bus_rx_epoch_t rx_epoch;
     bus_init_t req_init;
     kline_honda_call_t honda_call;
+    kline_obd_call_t obd_call;
+    struct {
+        bool enabled, cancelled, fault, pulse, activity;
+        uint32_t generation;
+        int64_t deadline;
+        bool (*current)(uint32_t generation);
+    } obd;
     struct {
         /* A logical StartComms failure can retain the physical start. Keep
          * both flags so a retry does not send another wake pulse. */
@@ -314,6 +323,14 @@ static bool honda_current(void) {
            g.honda.current && g.honda.current(g.honda.generation);
 }
 
+static bool obd_current(void) {
+    return !g.obd.fault &&
+           !__atomic_load_n(&g.obd.cancelled, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g.stop_requested, __ATOMIC_ACQUIRE) &&
+           esp_timer_get_time() < g.obd.deadline && g.obd.current &&
+           g.obd.current(g.obd.generation);
+}
+
 /* The mutex is created on the first open. Reading the counters of a bus that
  * has never been up is legitimate - the shell does it - and there is nothing
  * to race with when no task exists, so the guard degrades to nothing. */
@@ -368,6 +385,16 @@ static uint32_t span_us(int64_t from, int64_t to, uint32_t bt) {
  *         error on a 25 ms pulse the standard specifies to within one. */
 static void delay_until_us(int64_t deadline) {
     int64_t left = deadline - now_us();
+
+    if (g.obd.enabled) {
+        while (left > 1000 && obd_current()) {
+            vTaskDelay(pdMS_TO_TICKS(left > 10000 ? 10 : 1));
+            left = deadline - now_us();
+        }
+        if (left > 0 && obd_current())
+            delay_us((uint32_t)left);
+        return;
+    }
 
     if (left <= 0) {
         return;
@@ -444,7 +471,8 @@ static void tx_pin_to_uart(void) {
  *         the partial message. Used where what is in flight is known to
  *         predate what is about to happen. */
 static void rx_discard(void) {
-    uart_flush_input(KLINE_UART);
+    if (uart_flush_input(KLINE_UART) != ESP_OK && g.obd.enabled)
+        g.obd.fault = true;
     g.uart_pending_pos = 0;
     g.uart_pending_len = 0;
     g.asm_len = 0;
@@ -467,6 +495,10 @@ static bool uart_fill(TickType_t wait) {
         uart_read_bytes(KLINE_UART, g.uart_pending, sizeof(g.uart_pending), 0);
     if (n == 0 && wait)
         n = uart_read_bytes(KLINE_UART, g.uart_pending, 1, wait);
+    if (n < 0) {
+        g.obd.activity = true;
+        g.obd.fault = true;
+    }
     if (n <= 0) {
         return false;
     }
@@ -604,13 +636,20 @@ static bool detect_sync_baud(int64_t addr_end, uint32_t slack_ms,
 
             if (baud != 0) {
                 sync_capture_stop();
+                /* OBD requires one unambiguous sync word. The normal driver
+                 * can search past settling edges for a usable pattern. */
+                if (g.obd.enabled &&
+                    __atomic_load_n(&g.sync_edge_count, __ATOMIC_ACQUIRE) !=
+                        KLINE_SYNC_EDGE_COUNT)
+                    return false;
                 *baud_out = baud;
                 *sync_start_out = start;
                 return true;
             }
         }
 
-        if (count == KLINE_SYNC_CAPTURE_MAX || now_us() >= capture_deadline) {
+        if ((g.obd.enabled && !obd_current()) ||
+            count == KLINE_SYNC_CAPTURE_MAX || now_us() >= capture_deadline) {
             break;
         }
 
@@ -622,6 +661,8 @@ static bool detect_sync_baud(int64_t addr_end, uint32_t slack_ms,
             if (ticks == 0) {
                 ticks = 1;
             }
+            if (g.obd.enabled && ticks > pdMS_TO_TICKS(10))
+                ticks = pdMS_TO_TICKS(10);
             (void)ulTaskNotifyTake(pdTRUE, ticks);
         }
     }
@@ -655,6 +696,8 @@ static void asm_push(uint8_t b, int64_t when) {
          * Whatever this is, it is not one message; start over rather than
          * hold a buffer full of it. */
         g.stats.rx_too_long++;
+        if (g.obd.enabled)
+            g.obd.fault = true;
         g.asm_len = 0;
         g.asm_start_us = when;
         g.asm_buf[g.asm_len++] = b;
@@ -722,6 +765,8 @@ static bool asm_complete(bool gap_elapsed, kline_frame_t *out) {
         /* One or two bytes and then silence. A line settling after an
          * initialisation, or an ECU that gave up mid-message. */
         g.stats.rx_short++;
+        if (g.obd.enabled)
+            g.obd.fault = true;
         g.asm_len = 0;
         return false;
     }
@@ -735,6 +780,8 @@ validate:
     if ((g.cfg.checksum_rx || g.cfg.frame_mode == BUS_KLINE_FRAME_DISCOVERY) &&
         !checksum_ok) {
         g.stats.rx_bad_checksum++;
+        if (g.obd.enabled)
+            g.obd.fault = true;
         if (g.cfg.checksum_rx) {
             g.asm_len = 0;
             return false;
@@ -770,6 +817,7 @@ static bool rx_drain(kline_frame_t *out) {
                 continue;
             g.rx_invalid = false;
         }
+        g.obd.activity = true;
         asm_push(byte, g.uart_pending_us);
         if (asm_complete(false, out)) {
             return true;
@@ -781,6 +829,9 @@ static bool rx_drain(kline_frame_t *out) {
 static void tx_read_echo(kline_tx_t *tx, size_t limit);
 
 static void rx_fault(void) {
+    g.obd.activity = true;
+    if (g.obd.enabled && !g.obd.pulse)
+        g.obd.fault = true;
     if (g.tx && g.tx->echoed < g.tx->len)
         g.tx->failed = true;
     g.asm_len = 0;
@@ -803,6 +854,8 @@ static void uart_event(const uart_event_t *ev) {
         break;
     case UART_FIFO_OVF:
     case UART_BUFFER_FULL:
+        if (g.obd.enabled)
+            g.obd.fault = true;
         /* Bytes were lost, so whatever is half assembled is a fragment. The
          * next message delivered carries the flag, which is where J2534
          * clause 6.10 puts a buffer overflow: on the first message after it,
@@ -814,6 +867,9 @@ static void uart_event(const uart_event_t *ev) {
         rx_fault();
         break;
     case UART_BREAK:
+        g.obd.activity = true;
+        if (g.obd.enabled && !g.obd.pulse)
+            g.obd.fault = true;
         g.stats.rx_break++;
         g.pending_status |= BUS_RX_BREAK;
         break;
@@ -905,7 +961,7 @@ static bool rx_raw_byte(int64_t deadline_us, uint8_t *out) {
         int64_t left = deadline_us - now_us();
         TickType_t ticks;
 
-        if (left <= 0) {
+        if (left <= 0 || (g.obd.enabled && !obd_current())) {
             return false;
         }
 
@@ -913,6 +969,8 @@ static bool rx_raw_byte(int64_t deadline_us, uint8_t *out) {
         if (ticks == 0) {
             ticks = 1;
         }
+        if (g.obd.enabled && ticks > pdMS_TO_TICKS(10))
+            ticks = pdMS_TO_TICKS(10);
 
         if (uart_receive(ticks)) {
             *out = g.uart_pending[g.uart_pending_pos++];
@@ -967,6 +1025,27 @@ static void publish(kline_frame_t *f) {
     bus_notify(&listener);
 }
 
+/* A public queue timeout cannot account for bytes still in the UART or
+ * framer. Only the worker can certify that boundary without discarding it. */
+static int obd_empty(uint32_t sequence) {
+    kline_frame_t frame;
+    for (unsigned i = 0; i < KLINE_RX_QUEUE; ++i) {
+        if (!obd_current())
+            return BUS_ERR_CANCELLED;
+        if (!rx_drain(&frame))
+            break;
+        publish(&frame);
+    }
+    /* The last read can itself deliver a break or a framing error. */
+    if (uart_receive(0) || g.obd.fault || g.asm_len || g.rx_invalid ||
+        g.pending_status || !gpio_get_level(PIN_KLINE_RX))
+        return BUS_ERR_INIT;
+    if (bus_rx_sequence(&g.rx_epoch) != sequence ||
+        uxQueueMessagesWaiting(g.rx_q))
+        return BUS_ERR_RX_PENDING;
+    return 0;
+}
+
 /**
  * @brief Put a copy of what we transmitted into the receive queue.
  *
@@ -1019,7 +1098,8 @@ static int wait_before_tx(bool p3_only) {
     for (;;) {
         kline_frame_t frame;
         if (bus_tx_cancelled(g.active_control) ||
-            (g.honda.active && !honda_current()))
+            (g.honda.active && !honda_current()) ||
+            (g.obd.enabled && !obd_current()))
             return BUS_ERR_CANCELLED;
         if (rx_drain(&frame)) {
             if (g.honda.active) {
@@ -1154,9 +1234,11 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
      * 5 baud address word into the first reply of the session that followed
      * it is not a warning, it is noise. */
     uart_events();
-    if (g.honda.active) {
-        /* A Honda retry must not erase an incomplete or late ECU reply. */
-        if (uart_receive(0) || g.asm_len || g.rx_invalid || g.pending_status)
+    if (g.honda.active || g.obd.enabled) {
+        /* VIN discovery must not erase an incomplete or late ECU reply. */
+        if (uart_receive(0) || g.asm_len || g.rx_invalid || g.pending_status ||
+            (g.obd.enabled &&
+             (!obd_current() || !gpio_get_level(PIN_KLINE_RX))))
             return BUS_ERR_RX_PENDING;
     } else {
         rx_discard();
@@ -1169,7 +1251,8 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
     g.tx = &tx;
 
     for (size_t i = 0; i < len; i++) {
-        if (g.honda.active && !honda_current()) {
+        if ((g.honda.active && !honda_current()) ||
+            (g.obd.enabled && !obd_current())) {
             rc = BUS_ERR_CANCELLED;
             break;
         }
@@ -1268,6 +1351,14 @@ static void init_set_level(bool high) {
     }
 }
 
+static void send_5baud_bit(bool high) {
+    init_set_level(high);
+    if (g.obd.enabled)
+        delay_until_us(now_us() + W_TO_US(KLINE_5BAUD_BIT_MS));
+    else
+        vTaskDelay(pdMS_TO_TICKS(KLINE_5BAUD_BIT_MS));
+}
+
 /**
  * @brief The 5 baud address word, clause 5.1.5.2.2.
  *
@@ -1278,21 +1369,14 @@ static void init_set_level(bool high) {
  * the byte "exactly as provided".
  */
 static void send_5baud_address(uint8_t addr) {
-    const TickType_t bit = pdMS_TO_TICKS(KLINE_5BAUD_BIT_MS);
-
     tx_pin_to_gpio();
-
-    init_set_level(false);
-    vTaskDelay(bit);
-
+    send_5baud_bit(false);
     for (int i = 0; i < 8; i++) {
-        init_set_level(((addr >> i) & 1u) != 0);
-        vTaskDelay(bit);
+        if (g.obd.enabled && !obd_current())
+            break;
+        send_5baud_bit(((addr >> i) & 1u) != 0);
     }
-
-    init_set_level(true);
-    vTaskDelay(bit);
-
+    send_5baud_bit(true);
     tx_pin_to_uart();
 }
 
@@ -1305,6 +1389,38 @@ static int64_t init_idle_us(void) {
     uint32_t ms = g.cfg.w0_min > g.cfg.w5_min ? g.cfg.w0_min : g.cfg.w5_min;
 
     return W_TO_US(ms);
+}
+
+/* OBD must account for input throughout the idle interval, including bytes
+ * arriving in the last tick before the wake pulse. */
+static int init_wait_idle(int64_t idle_us) {
+    int64_t until = g.last_bus_us + idle_us;
+    if (!g.obd.enabled) {
+        delay_until_us(until);
+        rx_discard();
+        return 0;
+    }
+    for (;;) {
+        int rc = obd_empty(0);
+        if (rc)
+            return rc;
+        if (now_us() >= until)
+            break;
+        vTaskDelay(1);
+    }
+    g.obd.pulse = true;
+    return 0;
+}
+
+/* Only the errors from driving our own wake pattern may be cleared. */
+static bool init_finish_pulse(void) {
+    if (g.obd.enabled) {
+        uart_events();
+        g.obd.pulse = false;
+        g.pending_status = 0;
+    }
+    rx_discard();
+    return !g.obd.enabled || obd_current();
 }
 
 /**
@@ -1325,7 +1441,7 @@ static int init_5baud(const bus_init_t *in) {
     int64_t addr_end, sync_start, sync_at, kb1_at, kb2_at;
     uint8_t b, kb1, kb2;
     uint32_t configured_baud, detected_baud, bt;
-    uint32_t slack = KLINE_WINDOW_SLACK_MS;
+    uint32_t slack = g.obd.enabled ? 0 : KLINE_WINDOW_SLACK_MS;
 
     /* DATA_RATE is the configured starting point, not a cached result from a
      * previous ECU. The sync pattern may replace active_baud for this link. */
@@ -1338,16 +1454,18 @@ static int init_5baud(const bus_init_t *in) {
      * everything until it has the whole two seconds, so starting early is how
      * a tester makes a working vehicle look dead. J2534 lets an application
      * set this to zero and take that risk deliberately. */
-    delay_until_us(g.last_bus_us + init_idle_us());
-    rx_discard();
-
     ESP_LOGI(TAG, "5 baud init, address %02X", in->address);
+    int idle = init_wait_idle(init_idle_us());
+    if (idle)
+        return idle;
+
     send_5baud_address(in->address);
     addr_end = now_us();
 
     /* Our own address word came back through the loopback as two seconds of
      * framing errors. None of it is a message. */
-    rx_discard();
+    if (!init_finish_pulse())
+        return BUS_ERR_CANCELLED;
 
     /* W1: $55 is not merely a marker. Clause 5.1.5.2.2 requires the tester
      * to recognise the communication rate from its alternating bits. Capture
@@ -1357,6 +1475,9 @@ static int init_5baud(const bus_init_t *in) {
         g.stats.init_no_sync++;
         return BUS_ERR_INIT;
     }
+    if (g.obd.enabled && (!obd_current() || sync_start < addr_end ||
+                          detected_baud < 10192 || detected_baud > 10608))
+        return BUS_ERR_INIT;
 
     configured_baud = g.active_baud;
     bt = byte_time_at_baud(detected_baud);
@@ -1372,7 +1493,15 @@ static int init_5baud(const bus_init_t *in) {
         return BUS_ERR_INIT;
     }
 
-    rx_discard(); /* discard any old-rate UART interpretation */
+    if (g.obd.enabled) {
+        /* The UART may have sampled the same sync word as the edge capture.
+         * Consume that one byte, never an early key or another tester. */
+        if (uart_receive(0) && g.uart_pending[g.uart_pending_pos++] != 0x55)
+            return BUS_ERR_INIT;
+        if (uart_receive(0) || !obd_current())
+            return BUS_ERR_INIT;
+    } else
+        rx_discard(); /* discard any old-rate UART interpretation */
 
     ESP_LOGI(TAG, "sync 55 selected %" PRIu32 " baud (configured %" PRIu32 ")",
              detected_baud, configured_baud);
@@ -1389,6 +1518,8 @@ static int init_5baud(const bus_init_t *in) {
     }
     kb1_at = now_us();
     g.stats.last_w2_us = span_us(sync_at, kb1_at, bt);
+    if (g.obd.enabled && g.stats.last_w2_us > W_TO_US(g.cfg.w2_max))
+        return BUS_ERR_INIT;
 
     if (!rx_raw_byte(kb1_at + W_TO_US(g.cfg.w3_max + slack), &kb2)) {
         ESP_LOGW(TAG, "key byte 2 missing");
@@ -1397,6 +1528,9 @@ static int init_5baud(const bus_init_t *in) {
     }
     kb2_at = now_us();
     g.stats.last_w3_us = span_us(kb1_at, kb2_at, bt);
+    if (g.obd.enabled && (g.stats.last_w3_us > W_TO_US(g.cfg.w3_max) ||
+                          !kline_obd_keys(kb1, kb2)))
+        return BUS_ERR_INIT;
 
     if (!kline_decode_keybytes(kb1, kb2, &keys)) {
         /* Not a pair this tester recognises. Reported, not refused: J2534
@@ -1415,6 +1549,9 @@ static int init_5baud(const bus_init_t *in) {
     if (g.cfg.five_baud_mod == BUS_FIVE_BAUD_STD_INIT ||
         g.cfg.five_baud_mod == BUS_FIVE_BAUD_INV_KB2) {
         delay_until_us(kb2_at + W_TO_US(g.cfg.w4_min));
+        if (g.obd.enabled &&
+            (!obd_current() || now_us() - kb2_at > W_TO_US(g.cfg.w4_max)))
+            return BUS_ERR_INIT;
 
         b = (uint8_t)~kb2;
         int rc = tx_once(&b, 1, false, 0);
@@ -1432,13 +1569,19 @@ static int init_5baud(const bus_init_t *in) {
         if (!rx_raw_byte(from + W_TO_US(g.cfg.w4_max + slack), &b)) {
             ESP_LOGW(TAG, "no inverted address from the ECU");
             g.stats.init_no_addr++;
+            if (g.obd.enabled)
+                return BUS_ERR_INIT;
         } else {
             g.stats.last_w4_us = span_us(from, now_us(), bt);
+            if (g.obd.enabled && g.stats.last_w4_us > W_TO_US(g.cfg.w4_max))
+                return BUS_ERR_INIT;
 
             if ((uint8_t)~b != in->address) {
                 ESP_LOGW(TAG, "ECU answered address %02X, asked for %02X",
                          (uint8_t)~b, in->address);
                 g.stats.init_no_addr++;
+                if (g.obd.enabled)
+                    return BUS_ERR_INIT;
             }
         }
     }
@@ -1490,10 +1633,10 @@ static int init_fast(bus_init_t *io) {
         return BUS_ERR_INIT;
     }
 
-    delay_until_us(g.last_bus_us + W_TO_US(g.cfg.tidle));
-    rx_discard();
-
     ESP_LOGI(TAG, "fast init");
+    rc = init_wait_idle(W_TO_US(g.cfg.tidle));
+    if (rc)
+        return rc;
 
     tx_pin_to_gpio();
     t0 = now_us();
@@ -1504,7 +1647,8 @@ static int init_fast(bus_init_t *io) {
     tx_pin_to_uart();
 
     /* The low pulse reads as a break, and the release as a framing error. */
-    rx_discard();
+    if (!init_finish_pulse())
+        return BUS_ERR_CANCELLED;
     g.pending_status = 0;
 
     io->reply_len = 0;
@@ -1652,8 +1796,10 @@ static int do_init(kline_cmd_t which, bus_init_t *io) {
     if (which == CMD_FIVE_BAUD || io->reply_len)
         g.tx_answered = true;
 
+    if (g.obd.enabled && which == CMD_FIVE_BAUD && obd_empty(0))
+        return BUS_ERR_INIT;
     link_established();
-    if (which != CMD_FAST_INIT || !io->raw_response) {
+    if (!g.obd.enabled && (which != CMD_FAST_INIT || !io->raw_response)) {
         rx_discard();
     }
     g.pending_status = 0;
@@ -1668,7 +1814,9 @@ static int do_stop_comm(void) {
         return 0;
     }
 
-    if (g.link.variant == KLINE_VARIANT_KWP) {
+    /* The private OBD reader observes expiry after a complete VIN. Its
+     * cleanup never adds another functional request to a failed exchange. */
+    if (g.link.variant == KLINE_VARIANT_KWP && !g.obd.enabled) {
         /* Clause 5.2. ISO 9141-2 has no equivalent; there the ECU simply
          * times out at P3max. */
         msg[n++] = 0xC1;
@@ -1686,6 +1834,42 @@ static int do_stop_comm(void) {
     memset(&g.link, 0, sizeof(g.link));
     memset(&g.keys, 0, sizeof(g.keys));
     return 0;
+}
+
+static int obd_operation(void) {
+    if (g.obd_call.operation == KLINE_OBD_RX_EMPTY)
+        return obd_empty(g.obd_call.sequence);
+    /* The worker owns guard state and may already have processed traffic
+     * before this command arrived. Cancellation alone is caller-owned. */
+    if (g.obd.enabled)
+        return BUS_ERR_BAD_ARG;
+    if (g.obd.activity)
+        return BUS_ERR_RX_PENDING;
+    g.obd.generation = g.obd_call.generation;
+    g.obd.current = g.obd_call.current;
+    g.obd.deadline = g.obd_call.deadline_us;
+    g.obd.enabled = true;
+    memset(&g.req_init, 0, sizeof(g.req_init));
+    g.req_init.address = KLINE_INIT_ADDR_OBD;
+    bool fast = g.obd_call.operation == KLINE_OBD_FAST;
+    if (fast) {
+        memcpy(g.req_init.msg, "\xc1\x33\xf1\x81\x66", 5);
+        g.req_init.msg_len = 5;
+        g.req_init.raw_response = g.req_init.no_response = true;
+        g.req_init.tx_flags = BUS_TX_NO_CHECKSUM;
+    }
+    if (!obd_current())
+        return BUS_ERR_CANCELLED;
+    int rc = do_init(fast ? CMD_FAST_INIT : CMD_FIVE_BAUD, &g.req_init);
+    if (!rc && !obd_current())
+        rc = BUS_ERR_CANCELLED;
+    if (!rc) {
+        g.obd_call.tx_end_us = (uint32_t)g.tx_end_us;
+        g.obd_call.baud = g.active_baud;
+        g.obd_call.keys[0] = g.link.key[0];
+        g.obd_call.keys[1] = g.link.key[1];
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ *
@@ -2104,6 +2288,9 @@ static void kline_task(void *arg) {
         case CMD_HONDA:
             g.result = honda_operation();
             break;
+        case CMD_OBD:
+            g.result = obd_operation();
+            break;
         }
 
         xSemaphoreGive(g.cmd_done);
@@ -2262,6 +2449,7 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     __atomic_store_n(&g.uart_tx_unresolved, false, __ATOMIC_RELEASE);
     g.active_baud = g.cfg.baud;
     g.tx = NULL;
+    g.uart_pending_pos = g.uart_pending_len = 0;
     g.asm_len = 0;
     g.rx_invalid = false;
     g.suppress_until_us = 0;
@@ -2270,6 +2458,7 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     memset(&g.rx_epoch, 0, sizeof(g.rx_epoch));
     g.req_control = g.active_control = NULL;
     memset(&g.honda, 0, sizeof(g.honda));
+    memset(&g.obd, 0, sizeof(g.obd));
     memset(&g.link, 0, sizeof(g.link));
     memset(&g.keys, 0, sizeof(g.keys));
 
@@ -2695,6 +2884,64 @@ static int honda_ioctl(const kline_honda_call_t *call,
     return rc;
 }
 
+static int obd_ioctl(const kline_obd_call_t *call, kline_obd_call_t *out) {
+    if (!call || !out || !call->current || !call->poll ||
+        (unsigned)call->operation > KLINE_OBD_RX_EMPTY)
+        return BUS_ERR_BAD_ARG;
+    xSemaphoreTake(g.api_lock, portMAX_DELAY);
+    int rc = BUS_ERR_NOT_READY;
+    if (!g.started || command_blocked())
+        goto done;
+    bool boundary = call->operation == KLINE_OBD_RX_EMPTY;
+    if (boundary) {
+        if (!g.obd.enabled || call->generation != g.obd.generation ||
+            call->current != g.obd.current)
+            goto done;
+    } else {
+        if (g.obd.enabled || g.honda.active || g.link.connected ||
+            g.cfg.k_line_only || !g.cfg.checksum_rx || g.cfg.checksum_tx ||
+            g.cfg.periodic_ms || g.cfg.loopback || g.cfg.tx_retries ||
+            g.cfg.five_baud_mod != BUS_FIVE_BAUD_STD_INIT ||
+            g.cfg.frame_mode != (call->operation == KLINE_OBD_FAST
+                                     ? BUS_KLINE_FRAME_ISO14230
+                                     : BUS_KLINE_FRAME_ISO9141)) {
+            rc = BUS_ERR_BAD_ARG;
+            goto done;
+        }
+    }
+    g.obd_call = *call;
+    g.obd_call.poll = NULL;
+    g.obd_call.ctx = NULL;
+    if (!call->current(call->generation) || !call->poll(call->ctx) ||
+        now_us() >= call->deadline_us) {
+        __atomic_store_n(&g.obd.cancelled, true, __ATOMIC_RELEASE);
+        rc = BUS_ERR_CANCELLED;
+        goto done;
+    }
+    kline_cmd_t command = CMD_OBD;
+    if (xQueueSend(g.cmd_q, &command, 0) != pdTRUE)
+        goto done;
+    int64_t until = now_us() + 8000000;
+    for (;;) {
+        if (!call->current(call->generation) || !call->poll(call->ctx))
+            __atomic_store_n(&g.obd.cancelled, true, __ATOMIC_RELEASE);
+        if (xSemaphoreTake(g.cmd_done, pdMS_TO_TICKS(10)) == pdTRUE) {
+            rc = g.result;
+            *out = g.obd_call;
+            break;
+        }
+        if (now_us() >= until) {
+            __atomic_store_n(&g.obd.cancelled, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&g.command_timed_out, true, __ATOMIC_RELEASE);
+            rc = BUS_ERR_TIMEOUT;
+            break;
+        }
+    }
+done:
+    xSemaphoreGive(g.api_lock);
+    return rc;
+}
+
 static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
     int rc;
 
@@ -2712,6 +2959,8 @@ static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
     switch (id) {
     case BUS_IOCTL_KLINE_HONDA:
         return honda_ioctl(in, out);
+    case BUS_IOCTL_KLINE_OBD:
+        return obd_ioctl(in, out);
     case BUS_IOCTL_FIVE_BAUD_INIT:
     case BUS_IOCTL_FAST_INIT: {
         bus_init_t io;

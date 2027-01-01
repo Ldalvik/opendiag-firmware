@@ -183,6 +183,10 @@ typedef struct {
  */
 bool kline_decode_keybytes(uint8_t b1, uint8_t b2, kline_keybytes_t *out);
 
+/** @brief OBD discovery accepts only ISO 9141-2 and ISO 14230-4 key pairs
+ * in wire order (KB1 followed by KB2). */
+bool kline_obd_keys(uint8_t kb1, uint8_t kb2);
+
 /** @brief Odd parity over all eight bits, as the key bytes are defined. */
 bool kline_odd_parity(uint8_t b);
 

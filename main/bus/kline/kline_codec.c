@@ -143,6 +143,12 @@ bool kline_odd_parity(uint8_t b) {
 /** @brief Every KWP key byte pair puts this in key byte 2, Table 5. */
 #define KLINE_KB_KWP 0x8F
 
+bool kline_obd_keys(uint8_t kb1, uint8_t kb2) {
+    return (kb1 == kb2 && (kb1 == 0x08 || kb1 == 0x94)) ||
+           (kb2 == KLINE_KB_KWP &&
+            (kb1 == 0xE9 || kb1 == 0x6B || kb1 == 0x6D || kb1 == 0xEF));
+}
+
 /** Bit positions inside the capability key byte, derived from Table 5. */
 #define KB_AL0 0x01u
 #define KB_AL1 0x02u
