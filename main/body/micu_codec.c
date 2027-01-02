@@ -114,15 +114,16 @@ bool micu_classic_terminal(uint8_t nrc) {
     return memchr(mapped, nrc, sizeof mapped) != NULL;
 }
 
-typedef enum { PLAIN, FAST, COUNTED_ENTRY } init_t;
-
 static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
-                              init_t init, uint32_t window_ms,
-                              micu_read_t *out) {
-    bool fast = init != PLAIN;
+                              bool fast, uint32_t window_ms, micu_read_t *out) {
     const micu_io_t *io = s->io;
     bool counted = s->result.family == MICU_COUNTED;
     bool wake = !out;
+    /* Standalone discovery charges the previous counted poll. The
+     * manual caller checks the physical receipt from its first read. */
+    micu_window_t window =
+        wake || s->wire_reads ? MICU_WINDOW_WIRE : MICU_WINDOW_DISCOVERY;
+    bool scheduled = counted && window == MICU_WINDOW_DISCOVERY;
     /* Classic retries its whole wake. The counted slow writer can repeat
      * only the separate STARTCOMM write after a single five-baud init. */
     unsigned attempts = !wake      ? 1
@@ -144,7 +145,7 @@ static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
         uint32_t previous = 0, deadline = window_ms * 1000u;
         for (;;) {
             micu_frame_t frame = {0};
-            micu_rx_t rx = io->receive(io->ctx, deadline, &frame);
+            micu_rx_t rx = io->receive(io->ctx, window, deadline, &frame);
             if (counted && rx == MICU_RX_SERVICE_FAILED && !frame.len) {
                 s->service_failed = true;
                 return MICU_REJECTED;
@@ -159,7 +160,7 @@ static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
             /* The counted read scheduler consumes the current poll before
              * debiting it. Only an earlier expired pass closes that slot. */
             uint32_t checked =
-                counted && !wake ? frame.previous_poll_us : frame.elapsed_us;
+                scheduled ? frame.previous_poll_us : frame.elapsed_us;
             if (rx != MICU_RX_FRAME || checked >= deadline ||
                 frame.elapsed_us < previous)
                 return MICU_IO_ERROR;
@@ -171,13 +172,11 @@ static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
                 /* The counted slot consumes pending before matching the SID.
                  * Its time base stays at the original confirmed TX end. */
                 if (counted && p[2] == KLINE_NRC_RESPONSE_PENDING) {
-                    /* Ordinary reads reload P2* before charging the
-                     * current pass in 100 us ticks. The separate wake
-                     * window runs from receipt, not a read dispatch. */
-                    uint32_t base = wake ? frame.elapsed_us
-                                         : frame.previous_poll_us /
-                                               MICU_COUNTED_TICK_US *
-                                               MICU_COUNTED_TICK_US;
+                    uint32_t base = checked;
+                    if (scheduled)
+                        base -= base % MICU_COUNTED_TICK_US;
+                    else if (s->wire_reads)
+                        base = micu_wire_time(base);
                     if (base >= deadline || base > UINT32_MAX - MICU_P2_STAR_US)
                         return MICU_IO_ERROR;
                     previous = frame.elapsed_us;
@@ -186,11 +185,6 @@ static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
                         return MICU_IO_ERROR;
                     continue;
                 }
-                /* Only the FT_303_02 entry GNR treats the service byte
-                 * as a value. A completed negative returns to the caller
-                 * normally. Detection still requires a correlated SID. */
-                if (init == COUNTED_ENTRY)
-                    return MICU_OK;
                 if (p[1] != (wake ? KLINE_SVC_START_COMM : 0x21))
                     return MICU_BAD_FRAME;
                 if (wake)
@@ -215,8 +209,7 @@ static micu_status_t exchange(micu_session_t *s, const uint8_t *tx, size_t n,
     }
 }
 
-static micu_status_t wake_channel(micu_session_t *s, init_t init) {
-    bool fast = init != PLAIN;
+static micu_status_t wake_channel(micu_session_t *s, bool fast) {
     static const uint8_t request[] = {0x81, 0x46, 0xf0, 0x81, 0x38};
     const micu_io_t *io = s->io;
     bool classic = s->result.family == MICU_CLASSIC;
@@ -251,17 +244,13 @@ static micu_status_t wake_channel(micu_session_t *s, init_t init) {
         if (classic)
             return MICU_OK;
     }
-    return exchange(s, request, sizeof request, init,
+    return exchange(s, request, sizeof request, fast,
                     fast ? MICU_FAST_MS : MICU_SLOW_START_MS, NULL);
-}
-
-micu_status_t micu_counted_entry(micu_session_t *s) {
-    return wake_channel(s, COUNTED_ENTRY);
 }
 
 micu_status_t micu_wake(micu_session_t *s, bool fast) {
     s->service_failed = false;
-    micu_status_t status = wake_channel(s, fast ? FAST : PLAIN);
+    micu_status_t status = wake_channel(s, fast);
     if (!fast && status == MICU_OK) {
         s->result.gateway = 0x10;
         s->result.slow = true;
@@ -280,5 +269,5 @@ micu_status_t micu_read(micu_session_t *s, uint8_t address, uint8_t local,
     uint32_t window = s->result.family == MICU_CLASSIC ? MICU_CLASSIC_READ_MS
                       : local == MICU_ID_LOCAL         ? MICU_COUNTED_ID_MS
                                                        : MICU_COUNTED_LOCAL_MS;
-    return exchange(s, request, sizeof request, PLAIN, window, &out);
+    return exchange(s, request, sizeof request, false, window, &out);
 }

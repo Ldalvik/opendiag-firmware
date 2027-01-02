@@ -51,19 +51,21 @@ typedef struct {
     micu_tx_t release_tx;
 } micu_lighting_result_t;
 
-/* The testing dialog begins only after a positive start and returns
- * MICU_OK to release. Zero idle_ms disables TesterPresent for this route. */
-typedef micu_status_t (*micu_lighting_dialog_t)(
-    void *ctx, const micu_lighting_route_t *route, uint32_t idle_ms);
+/* A zero deadline starts the testing dialog. Otherwise watch for extra
+ * replies through the TX-relative deadline. Only a clean WINDOW_END
+ * can confirm the first result. Maintenance never resets that clock. */
+typedef micu_rx_t (*micu_lighting_wait_t)(void *ctx,
+                                          const micu_lighting_route_t *route,
+                                          uint32_t deadline_us,
+                                          uint32_t idle_ms,
+                                          micu_frame_t *frame);
 
 micu_light_t micu_light_from_name(const char *name);
 micu_status_t micu_lighting_run(const micu_lighting_request_t *request,
-                                const micu_io_t *io,
-                                micu_lighting_dialog_t dialog,
+                                const micu_io_t *io, micu_lighting_wait_t wait,
                                 micu_lighting_result_t *result);
 
-/* U.S. Lighting candidates from one completed discovery. The result assumes
- * normal role registration. Fitment, function binding and operator access
- * remain unverified. Only entries before the returned count are valid. */
+/* U.S. candidates from one completed discovery. Classic uses roster roles,
+ * counted uses registered links. Neither confirms fitment or access. */
 size_t micu_lighting_preview(const micu_result_t *scan,
                              micu_lighting_route_t routes[MICU_LIGHTING_COUNT]);

@@ -24,14 +24,20 @@ typedef struct {
     uint8_t model_code;
     bool opened;
     bool service_failed;
+    bool wire_reads; /* Counted manual reads use the physical receive window. */
 } micu_session_t;
+
+/* Manual K-Line passes whole milliseconds since TX to the HDS handlers.
+ * Keep the transport API in microseconds, including discovery's finer tick. */
+static inline uint32_t micu_wire_time(uint32_t us) {
+    return us / 1000u * 1000u;
+}
 
 /* Start with a zeroed session plus IO, family and optional profile. The
  * inventory belongs to the caller and is valid only after a clean close. */
 micu_status_t micu_scan(micu_session_t *s);
 micu_status_t micu_open_channel(micu_session_t *s);
 micu_status_t micu_close_channel(micu_session_t *s);
-micu_status_t micu_counted_entry(micu_session_t *s);
 micu_status_t micu_wake(micu_session_t *s, bool fast);
 const uint8_t *micu_payload(const micu_frame_t *frame, uint8_t address,
                             size_t *size);

@@ -82,7 +82,9 @@ TEST(classic_dde_selects_relay_without_pw_but_pw_alone_redirects_only_drl) {
     scan = scan_for(MICU_CLASSIC, 0x13);
     child(&scan, 0x30);
     micu_lighting_route_t routes[MICU_LIGHTING_COUNT];
-    TEST_ASSERT_EQUAL_INT(6, micu_lighting_preview(&scan, routes));
+    TEST_ASSERT_EQUAL_INT(7, micu_lighting_preview(&scan, routes));
+    TEST_ASSERT_EQUAL_INT(0x11, routes[MICU_DRL].target);
+    TEST_ASSERT_EQUAL_INT(0x0a, routes[MICU_DRL].local_id);
     for (size_t i = 0; i < 6; ++i) {
         TEST_ASSERT(strcmp(routes[i].name, "drl"));
         TEST_ASSERT_EQUAL_INT(0x13, routes[i].target);
@@ -106,15 +108,15 @@ TEST(classic_missing_target_and_counted_registration_are_distinct) {
     micu_lighting_route_t routes[MICU_LIGHTING_COUNT];
     micu_result_t scan = scan_for(MICU_CLASSIC, 0x18);
     scan.tags[35] = 0x13;
-    TEST_ASSERT_EQUAL_INT(0, micu_lighting_preview(&scan, routes));
+    check_routes(&scan, 0x13, false);
     scan.driver_removed = true;
-    TEST_ASSERT_EQUAL_INT(3, micu_lighting_preview(&scan, routes));
-    for (size_t i = 0; i < 3; ++i) {
-        TEST_ASSERT_EQUAL_INT(MICU_LEFT + i, routes[i].light);
-        TEST_ASSERT_EQUAL_INT(0x18, routes[i].target);
+    TEST_ASSERT_EQUAL_INT(7, micu_lighting_preview(&scan, routes));
+    for (size_t i = 0; i < 7; ++i) {
+        bool signal = i >= MICU_LEFT && i <= MICU_HAZARD;
+        TEST_ASSERT_EQUAL_INT(signal ? 0x18 : 0x13, routes[i].target);
     }
     scan.tags[35] = 0x35;
-    TEST_ASSERT_EQUAL_INT(3, micu_lighting_preview(&scan, routes));
+    check_routes(&scan, 0x18, true);
     scan = scan_for(MICU_COUNTED, 0x18);
     child(&scan, 0x30);
     scan.tags[scan.tag_count++] = 0x11;
@@ -203,12 +205,22 @@ static event_t *action(uint8_t a, uint8_t local, uint8_t value, uint8_t flag) {
     return e;
 }
 
-static micu_status_t dialog(void *ctx, const micu_lighting_route_t *route,
-                            uint32_t idle_ms) {
+static micu_rx_t dialog(void *ctx, const micu_lighting_route_t *route,
+                        uint32_t until, uint32_t idle_ms, micu_frame_t *frame) {
+    frame->elapsed_us = until;
+    if (until) {
+        if (cursor < used && events[cursor].op == RX)
+            return receive(ctx, MICU_WINDOW_WIRE, until, frame);
+        return MICU_RX_WINDOW_END;
+    }
     event_t *e = take(DIALOG);
     TEST_ASSERT_EQUAL_INT(e->address, route->target);
     TEST_ASSERT_EQUAL_INT(e->deadline, idle_ms);
-    return e->fail ? MICU_CANCELLED : MICU_OK;
+    if (e->fail)
+        return MICU_RX_CANCELLED;
+    if (cursor < used && events[cursor].op == RX)
+        return receive(ctx, MICU_WINDOW_WIRE, 0, frame);
+    return MICU_RX_WINDOW_END;
 }
 
 static void release(uint8_t target) {
@@ -293,11 +305,44 @@ TEST(classic_retries_only_completed_negatives_and_releases_the_same_relay) {
     TEST_ASSERT_EQUAL_STRING("release_failed", out.release);
 }
 
-TEST(classic_misses_and_uncertain_writes_never_start_a_dialog) {
+TEST(classic_dde_or_pw_alone_can_address_a_relay_without_a_child_alias) {
+    for (int drl = 0; drl < 2; ++drl) {
+        td_setup();
+        uint8_t role = drl ? 0x30 : 0x35, local = drl ? 0x0a : 5;
+        unsigned ms = drl ? 650 : 1100;
+        start();
+        positive(0x13, 0, 1);
+        for (uint8_t page = 1; page <= 7; ++page)
+            positive(0x13, page, page == 2 ? role : 0);
+        identity_read(0x13, "080TA0");
+        negative(role, 0x14);
+        add(CLOSE);
+
+        start();
+        action(0x11, local, 15, 0);
+        REPLY(0x11, ms, 0x70, local);
+        release(0x11);
+        REPLY(0x11, ms, 0x60);
+        add(CLOSE);
+        micu_lighting_result_t out = run(drl ? MICU_DRL : MICU_HIGH, MICU_OK);
+        TEST_ASSERT_EQUAL_INT(0x11, out.route.target);
+        TEST_ASSERT_EQUAL_STRING("", out.binding.name);
+    }
+}
+
+TEST(classic_unknown_template_preserves_the_selected_target) {
     discover_classic("??????", false);
-    TEST_ASSERT_EQUAL_STRING("binding_unresolved",
-                             run(MICU_LEFT, MICU_BAD_IDENTITY).outcome);
-    td_setup();
+    start();
+    action(0x13, 0x0a, 5, 0);
+    REPLY(0x13, 1100, 0x70, 0x0a);
+    release(0x13);
+    REPLY(0x13, 1100, 0x60);
+    add(CLOSE);
+    micu_lighting_result_t out = run(MICU_LEFT, MICU_OK);
+    TEST_ASSERT_EQUAL_STRING("", out.binding.name);
+}
+
+TEST(classic_uncertain_writes_and_terminal_negatives_never_start_a_dialog) {
     discover_classic("080TA0", false);
     start();
     action(0x13, 0x0a, 5, 0)->fail = true;
@@ -319,12 +364,11 @@ TEST(counted_factory_vid_precedes_start_and_relay_vid_follows_it) {
     add(OPEN);
     negative(0x18, 0x14);
     add(FAST);
-    /* At entry alone GNR byte one is a value, not a SID filter. */
-    REPLY(0x46, 650, 0x7f, 0x99, 0x22);
+    REPLY(0x46, 650, 0x7f, 0x81, 0x22);
     identity_read(0x11, "165TZ5");
     action(0x11, 0x0a, 15, 0);
     REPLY(0x11, 1500, 0x7f, 0x21, 0x78);
-    REPLY(0x11, 5012, 0x7f, 0x30, 0x78)->elapsed_us = 3000000;
+    REPLY(0x11, 5012, 0x7f, 0x30, 0x78)->elapsed_us = 3000999;
     REPLY(0x11, 8000, 0x70, 0x0a)->elapsed_us = 7900000;
     release(0x11);
     REPLY(0x11, 1500, 0x60);
@@ -501,4 +545,180 @@ TEST(
         TEST_ASSERT_EQUAL_STRING("unsupported", out.outcome);
         TEST_ASSERT_EQUAL_INT(MICU_NOT_SENT, out.release_tx);
     }
+}
+
+TEST(counted_entry_checks_the_wire_sid_and_never_recovers_on_a_function_error) {
+    for (int fault = 0; fault < 3; ++fault) {
+        td_setup();
+        discover_counted(0x10, false);
+        add(OPEN);
+        identity_read(0x10, "140T5A");
+        add(FAST);
+        REPLY(0x46, 650, 0x7f, 0x21, 0x78);
+        if (fault == 0)
+            REPLY(0x46, 5012, 0x7f, 0x21, 0x22);
+        else
+            add(fault == 1 ? SERVICE_ERROR : LOST)->deadline = 5012;
+        add(CLOSE);
+        micu_lighting_result_t out =
+            run(MICU_HIGH, fault == 0   ? MICU_BAD_FRAME
+                           : fault == 1 ? MICU_REJECTED
+                                        : MICU_IO_ERROR);
+        TEST_ASSERT_EQUAL_INT(MICU_LIGHT_SKIPPED, out.start_state);
+    }
+}
+
+TEST(counted_lighting_checks_physical_time_from_the_first_read) {
+    for (unsigned step = 0; step < 4; ++step) {
+        td_setup();
+        family = MICU_COUNTED;
+        start();
+        const uint8_t locals[] = {0, 0x14, 0x14, 1};
+        for (unsigned i = 0; i < step; ++i)
+            positive(0x10, locals[i], 1);
+        unsigned ms = request(0x10, locals[step]);
+        micu_frame_t *pending = REPLY(0x10, ms, 0x7f, 0x99, 0x78);
+        pending->previous_poll_us = 31000;
+        pending->elapsed_us = 127999;
+        REPLY(0x10, 5127, 0x61, locals[step], 1, 0, 0, 0, 0, 0)->elapsed_us =
+            5127000;
+        add(CLOSE);
+        run(MICU_HIGH, MICU_IO_ERROR);
+    }
+}
+
+TEST(counted_function_vid_uses_received_time_for_pending_and_expiry) {
+    for (int pending = 0; pending <= 1; ++pending) {
+        td_setup();
+        discover_counted(0x10, false);
+        add(OPEN);
+        request(0x10, 0x14);
+        if (pending)
+            REPLY(0x10, 1500, 0x7f, 0x99, 0x78)->elapsed_us = 127999;
+        unsigned limit = pending ? 5127 : 1500;
+        REPLY(0x10, limit, 0x61, 0x14, '1', '4', '0', 'T', '5', 'A')
+            ->elapsed_us = limit * 1000;
+        add(CLOSE);
+        run(MICU_HEADLIGHT, MICU_IO_ERROR);
+    }
+}
+
+TEST(classic_wrong_start_echo_is_unconfirmed_without_retry_or_release) {
+    discover_classic("080TA0", false);
+    start();
+    action(0x13, 0x0a, 5, 0);
+    REPLY(0x13, 1100, 0x70, 0x0b);
+    add(CLOSE);
+    micu_lighting_result_t out = run(MICU_LEFT, MICU_BAD_FRAME);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_FAILED, out.release_state);
+    TEST_ASSERT_EQUAL_INT(MICU_NOT_SENT, out.release_tx);
+}
+
+TEST(classic_pending_requires_a_later_millisecond_for_the_next_reply) {
+    discover_classic("080TA0", false);
+    start();
+    action(0x13, 0x0a, 5, 0);
+    REPLY(0x13, 1100, 0x7f, 0x30, 0x78)->elapsed_us = 13000;
+    REPLY(0x13, 2000, 0x70, 0x0a)->elapsed_us = 13999;
+    add(CLOSE);
+    micu_lighting_result_t out = run(MICU_LEFT, MICU_IO_ERROR);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+    TEST_ASSERT_EQUAL_INT(MICU_NOT_SENT, out.release_tx);
+}
+
+TEST(paired_terminals_invalidate_only_the_affected_operation) {
+    for (int pair = 0; pair < 8; ++pair) {
+        td_setup();
+        counted_signal();
+        bool stop = pair & 4;
+        if (stop) {
+            REPLY(0x10, 1500, 0x70, 8);
+            release(0x10);
+        }
+        for (int i = 0; i < 2; ++i) {
+            bool negative = pair & (1 << i);
+            unsigned deadline = i && !stop && !(pair & 1) ? 0 : 1500;
+            if (negative)
+                REPLY(0x10, deadline, 0x7f, stop ? 0x20 : 0x30, 0x31);
+            else if (stop)
+                REPLY(0x10, deadline, 0x60);
+            else
+                REPLY(0x10, deadline, 0x70, 8);
+            if (!stop && !i && !negative) {
+                event_t *d = add(DIALOG);
+                d->address = 0x10;
+                d->deadline = 2000;
+            }
+        }
+        if (!stop) {
+            action(0x10, 0, 0, 0);
+            REPLY(0x10, 1500, 0x60);
+        }
+        add(CLOSE);
+        micu_lighting_result_t out = run(MICU_HAZARD, MICU_IO_ERROR);
+        TEST_ASSERT_EQUAL_INT(stop ? MICU_LIGHT_ACK : MICU_LIGHT_UNCERTAIN,
+                              out.start_state);
+        TEST_ASSERT_EQUAL_INT(stop ? MICU_LIGHT_UNCERTAIN : MICU_LIGHT_ACK,
+                              out.release_state);
+        TEST_ASSERT_EQUAL_INT(MICU_SENT, out.release_tx);
+    }
+}
+
+TEST(classic_conflict_cancels_retries_and_limits_cleanup_to_one_write) {
+    discover_classic("080TA0", false);
+    start();
+    action(0x13, 0x0a, 5, 0);
+    REPLY(0x13, 1100, 0x7f, 0x30, 0x21);
+    REPLY(0x13, 1100, 0x70, 0x0a)->elapsed_us = 20000;
+    REPLY(0x13, 75, 0x70, 0x0a)->elapsed_us = 30000;
+    action(0x13, 0, 0, 0);
+    REPLY(0x13, 1100, 0x7f, 0x20, 0x21);
+    add(CLOSE);
+    micu_lighting_result_t out = run(MICU_LEFT, MICU_IO_ERROR);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_REJECTED, out.release_state);
+}
+
+TEST(foreign_pending_corrupt_or_excess_input_after_a_final_blocks_cleanup) {
+    for (int fault = 0; fault < 4; ++fault) {
+        td_setup();
+        counted_signal();
+        REPLY(0x10, 1500, 0x70, 8);
+        event_t *d = add(DIALOG);
+        d->address = 0x10;
+        d->deadline = 2000;
+        switch (fault) {
+        case 0:
+            REPLY(0x18, 0, 0x70, 8);
+            break;
+        case 1:
+            REPLY(0x10, 0, 0x7f, 0x30, 0x78);
+            break;
+        case 2:
+            REPLY(0x10, 0, 0x70, 8)->bytes[5] ^= 1;
+            break;
+        case 3:
+            for (unsigned i = 0; i < 9; ++i)
+                REPLY(0x10, i ? 32 : 0, 0x70, 8);
+            break;
+        }
+        add(CLOSE);
+        micu_lighting_result_t out = run(MICU_HAZARD, MICU_BAD_FRAME);
+        TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+        TEST_ASSERT_EQUAL_INT(MICU_NOT_SENT, out.release_tx);
+    }
+}
+
+TEST(late_start_after_release_invalidates_both_outcomes) {
+    counted_signal();
+    REPLY(0x10, 1500, 0x70, 8);
+    release(0x10);
+    REPLY(0x10, 1500, 0x60);
+    REPLY(0x10, 1500, 0x70, 8)->elapsed_us = 1499000;
+    add(CLOSE);
+    micu_lighting_result_t out = run(MICU_HAZARD, MICU_BAD_FRAME);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.release_state);
+    TEST_ASSERT_EQUAL_INT(MICU_SENT, out.release_tx);
 }

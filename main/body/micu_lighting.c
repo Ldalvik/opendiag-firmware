@@ -32,16 +32,6 @@ static bool listed(const micu_result_t *s, uint8_t address) {
     return s->gateway == address || memchr(s->tags, address, s->tag_count);
 }
 
-static const micu_identity_t *identity(const micu_result_t *s,
-                                       uint8_t address) {
-    for (size_t i = 0; i < s->identity_count; ++i) {
-        const micu_identity_t *id = &s->identities[i];
-        if (id->address == address)
-            return id;
-    }
-    return NULL;
-}
-
 static bool usable(const micu_identity_t *id) {
     return id && !id->blank && (!id->configured || id->has_config) &&
            memcmp(id->id, (uint8_t[6]){0}, sizeof id->id) &&
@@ -65,56 +55,76 @@ static bool complete(const micu_result_t *s) {
            (root || s->gateway == DRIVER || s->gateway == 0x17);
 }
 
-const micu_identity_t *micu_lighting_select(const micu_result_t *s,
-                                            micu_light_t light,
-                                            micu_lighting_route_t *route) {
-    if (!route || (unsigned)light >= MICU_LIGHTING_COUNT || !complete(s))
-        return NULL;
+typedef struct {
+    uint8_t normal, signals, drl;
+    bool classic;
+} targets_t;
+
+/* Resolve all three call paths once. BCANFT chooses its arguments from
+ * the raw roles before the writer, independently of a tblEcu alias. */
+static inline targets_t targets(const micu_result_t *s, bool signals_only) {
+    uint8_t g = s->gateway;
     bool classic = s->family == MICU_CLASSIC;
-    bool drl = light == MICU_DRL;
-    bool signal = !lights[light].relay_id;
-    uint8_t target = s->gateway;
+    uint8_t direct = classic && listed(s, DRIVER) ? DRIVER : g;
+    targets_t t = {.classic = classic,
+                   .signals = s->driver_removed ? g : direct};
+    if (signals_only)
+        return t;
     if (classic) {
-        /* Signals use IsSystemTypeEnabled. The other calls read the raw
-         * driver flag and must not substitute another target on a miss. */
-        if (listed(s, DRIVER) && !(signal && s->driver_removed))
-            target = DRIVER;
-        if (!signal &&
-            (listed(s, DDE) || (listed(s, PW) && (drl || listed(s, RELAY)))))
-            target = RELAY;
-    } else if (!signal && identity(s, PW) && identity(s, RELAY)) {
-        /* Registration, not the raw tag list, drives the counted map.
-         * This also handles BCM prefix expansion and failed child probes. */
-        target = RELAY;
+        bool dde = listed(s, DDE), pw = listed(s, PW);
+        /* Only the signals check for a removed driver. 87EB needs PW
+         * alone where 8BA3 requires both PW and RELAY. */
+        t.normal = dde || (pw && listed(s, RELAY)) ? RELAY : direct;
+        t.drl = dde || pw ? RELAY : direct;
+        return t;
     }
-    const micu_identity_t *id = identity(s, target);
-    if (!usable(id))
-        return NULL;
+    /* Counted uses successful registrations, including BCM prefix
+     * expansion. A failed child probe contributes no role. */
+    bool pw = false, relay = false;
+    for (size_t i = 1; i < s->identity_count && !(pw && relay); ++i) {
+        uint8_t a = s->identities[i].address;
+        pw |= a == PW;
+        relay |= a == RELAY;
+    }
+    t.normal = t.drl = pw && relay ? RELAY : g;
+    return t;
+}
+
+static void describe(micu_lighting_route_t *route, micu_light_t light,
+                     targets_t t) {
+    bool drl = light == MICU_DRL;
+    uint8_t a = drl ? t.drl : lights[light].relay_id ? t.normal : t.signals;
     *route = (micu_lighting_route_t){
         .name = lights[light].name,
         .light = light,
-        .item = classic ? lights[light].classic : lights[light].counted,
-        .target = target,
+        .item = t.classic ? lights[light].classic : lights[light].counted,
+        .target = a,
         .local_id =
-            target == RELAY ? lights[light].relay_id : lights[light].direct_id,
-        .min_level = classic ? 0
-                     : drl   ? 2
-                             : 1,
-        .validation_required = classic && drl,
+            a == RELAY ? lights[light].relay_id : lights[light].direct_id,
+        .min_level = t.classic ? 0
+                     : drl     ? 2
+                               : 1,
+        .validation_required = t.classic && drl,
     };
-    return id;
+}
+
+bool micu_lighting_select(const micu_result_t *s, micu_light_t light,
+                          micu_lighting_route_t *route) {
+    if (!route || (unsigned)light >= MICU_LIGHTING_COUNT || !complete(s))
+        return false;
+    describe(route, light, targets(s, !lights[light].relay_id));
+    return true;
 }
 
 size_t
-micu_lighting_preview(const micu_result_t *scan,
+micu_lighting_preview(const micu_result_t *s,
                       micu_lighting_route_t routes[MICU_LIGHTING_COUNT]) {
-    if (!routes)
+    if (!routes || !complete(s))
         return 0;
-    size_t count = 0;
+    targets_t t = targets(s, false);
     for (unsigned i = 0; i < MICU_LIGHTING_COUNT; ++i)
-        if (micu_lighting_select(scan, (micu_light_t)i, &routes[count]))
-            ++count;
-    return count;
+        describe(&routes[i], (micu_light_t)i, t);
+    return MICU_LIGHTING_COUNT;
 }
 
 void micu_lighting_record(const micu_lighting_route_t *route, uint8_t pdu[8]) {

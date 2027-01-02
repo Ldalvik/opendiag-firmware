@@ -14,8 +14,7 @@
 #define BUS VIF_BUS_KLINE
 
 typedef struct {
-    bool claimed, counted, cancelled, reading, testing, starting,
-        keepalive_failed;
+    bool claimed, counted, cancelled, testing, interrupted, keepalive_failed;
     uint32_t sequence, tx_end_us, last_poll_us, rx_us;
     uint32_t console;
     bus_stats_t baseline;
@@ -193,14 +192,8 @@ static micu_tx_t fast_wake(channel_t *c, const uint8_t *bytes, size_t len) {
     return MICU_SENT;
 }
 
-static micu_tx_t send_frame(void *ctx, bool fast, const uint8_t *bytes,
-                            size_t len) {
-    channel_t *c = ctx;
-    c->starting = false;
-    c->reading = false;
-    c->last_poll_us = 0;
-    if (fast)
-        return fast_wake(c, bytes, len);
+static micu_tx_t transmit(channel_t *c, const uint8_t *bytes, size_t len,
+                          uint32_t *end) {
     bus_msg_t msg;
     bus_msg_tx(&msg, bytes, len, 0);
     uint32_t flags = BUS_TX_CHECK_RX | BUS_TX_NO_CHECKSUM;
@@ -214,59 +207,67 @@ static micu_tx_t send_frame(void *ctx, bool fast, const uint8_t *bytes,
         return MICU_NOT_SENT;
     if (!tx.ended || tx.status)
         return MICU_TX_ERROR;
-    c->tx_end_us = tx.ended_us;
-    size_t header = (bytes[0] & 63) ? 3 : 4;
-    c->starting = len == header + 9 && bytes[header] == 0x30;
-    c->reading = len == header + 4 && bytes[header] == 0x21;
+    *end = tx.ended_us;
     return MICU_SENT;
 }
 
-static bool settled_empty(channel_t *c, uint32_t deadline_us) {
-    /* Only an unanswered classic read can earn a retry. Check the same
-     * receive epoch on the UART worker after the entire window elapsed. */
-    return c->reading && !c->counted &&
-           deadline_us == MICU_CLASSIC_READ_MS * 1000u && settled(c);
+static micu_tx_t send_frame(void *ctx, bool fast, const uint8_t *bytes,
+                            size_t len) {
+    channel_t *c = ctx;
+    c->last_poll_us = 0;
+    if (fast)
+        return fast_wake(c, bytes, len);
+    return transmit(c, bytes, len, &c->tx_end_us);
 }
 
-static micu_rx_t receive_frame(void *ctx, uint32_t deadline_us,
-                               micu_frame_t *frame) {
-    channel_t *c = ctx;
+/* One checked dequeue for discovery, lighting and post-reply observation.
+ * A queue timeout is only an empty poll. It cannot settle a transaction. */
+static int poll_frame(channel_t *c, micu_frame_t *frame, TickType_t ticks) {
     bus_msg_t msg;
     bus_msg_init(&msg, frame->bytes, sizeof frame->bytes);
+    int n = vif_bus_recv(OWNER, BUS, &msg, ticks);
+    frame->previous_poll_us = c->last_poll_us;
+    c->last_poll_us = (uint32_t)esp_timer_get_time() - c->tx_end_us;
+    if (n == BUS_ERR_TIMEOUT)
+        return 0;
+    bus_stats_t now;
+    uint32_t age = msg.timestamp_us - c->tx_end_us;
+    if (n <= 0 || n != msg.len || msg.status ||
+        msg.sequence != c->sequence + 1 || !healthy(c, &now) ||
+        age > c->last_poll_us)
+        return -1;
+    c->baseline.rx_bytes += msg.len;
+    c->sequence = msg.sequence;
+    c->rx_us = msg.timestamp_us;
+    frame->len = msg.len;
+    frame->elapsed_us = age;
+    return 1;
+}
+
+static micu_rx_t receive_frame(void *ctx, micu_window_t window,
+                               uint32_t deadline_us, micu_frame_t *frame) {
+    channel_t *c = ctx;
+    bool counted_read = c->counted && window == MICU_WINDOW_DISCOVERY;
     while (active(c) && vif_bus_is_open(OWNER, BUS)) {
         uint32_t elapsed = (uint32_t)esp_timer_get_time() - c->tx_end_us;
-        /* An empty counted read poll already charged to expiry cannot
-         * be revived by another delivery on a subsequent pass. */
-        bool counted_read = c->counted && c->reading;
         if (counted_read && c->last_poll_us >= deadline_us)
             return MICU_RX_ERROR;
-        /* Poll before expiry. A timely final may be queued behind a
-         * pending response while the shell is descheduled. */
+        /* Poll before expiry. A timely final may already be queued. */
         bool expired = elapsed >= deadline_us;
-        int n = vif_bus_recv(OWNER, BUS, &msg, expired ? 0 : 1);
-        frame->previous_poll_us = c->last_poll_us;
-        c->last_poll_us = (uint32_t)esp_timer_get_time() - c->tx_end_us;
-        if (n == BUS_ERR_TIMEOUT) {
-            if (!expired)
-                continue;
-            frame->elapsed_us = elapsed;
-            if (c->starting && settled(c))
-                return MICU_RX_ACTION_TIMEOUT;
-            return settled_empty(c, deadline_us) ? MICU_RX_SETTLED_EMPTY
-                                                 : MICU_RX_ERROR;
-        }
-        bus_stats_t now;
-        uint32_t age = msg.timestamp_us - c->tx_end_us;
-        if (n <= 0 || n != msg.len || msg.status ||
-            msg.sequence != c->sequence + 1 || !healthy(c, &now) ||
-            (!counted_read && age >= deadline_us) || age > c->last_poll_us)
+        int n = poll_frame(c, frame, expired ? 0 : 1);
+        if (n < 0 || (n && !counted_read && frame->elapsed_us >= deadline_us))
             return MICU_RX_ERROR;
-        c->baseline.rx_bytes += msg.len;
-        c->sequence = msg.sequence;
-        c->rx_us = msg.timestamp_us;
-        frame->len = msg.len;
-        frame->elapsed_us = age;
-        return MICU_RX_FRAME;
+        if (n)
+            return MICU_RX_FRAME;
+        if (!expired)
+            continue;
+        frame->elapsed_us = elapsed;
+        if (window == MICU_WINDOW_ACTIVATION && settled(c))
+            return MICU_RX_WINDOW_END;
+        if (window == MICU_WINDOW_DISCOVERY && !c->counted &&
+            deadline_us == MICU_CLASSIC_READ_MS * 1000u && settled(c))
+            return MICU_RX_SETTLED_EMPTY;
+        return MICU_RX_ERROR;
     }
     return MICU_RX_ERROR;
 }
@@ -285,7 +286,7 @@ static micu_status_t finish(channel_t *channel, micu_status_t result) {
     /* Even a failed open or close can leave a retained VIF claim. */
     if (!release(channel) || result == MICU_CLOSE_FAILED)
         return MICU_CLOSE_FAILED;
-    return channel->cancelled ? MICU_CANCELLED : result;
+    return channel->cancelled || channel->interrupted ? MICU_CANCELLED : result;
 }
 
 static micu_status_t scan(micu_family_t family, uint8_t link_count,
@@ -309,67 +310,103 @@ micu_status_t micu_vif_discover_classic(const micu_classic_profile_t *profile,
     return scan(MICU_CLASSIC, 0, profile, out);
 }
 
-/* Keep console input in one place while the dialog owns it. The queued
- * stop line wins over maintenance, including at the idle boundary. */
-static micu_status_t testing(void *ctx, const micu_lighting_route_t *route,
-                             uint32_t idle_ms) {
-    channel_t *c = ctx;
-    char line[4];
-    bool ready = false;
-    size_t used = 0;
-    uint8_t frame[] = {0x80, route->target, 0xf0, 2, 0x3e, 2, 0};
-    frame[6] = kline_checksum(frame, 6);
-    uint32_t last = c->counted ? c->rx_us : c->tx_end_us;
-    c->testing = true;
-    printf(
-        "micu %s waiting for off. Press Enter or type off and press Enter.\n",
-        route->name);
-    fflush(stdout);
-    micu_status_t status = MICU_CANCELLED;
-    while (console_current(c->console) && vif_bus_is_open(OWNER, BUS)) {
+typedef struct {
+    char bytes[4];
+    size_t used;
+} stop_line_t;
+
+/* Bound each pass so that a continuous stream of console input cannot
+ * starve reception. A queued stop takes precedence over maintenance. */
+static bool stop_requested(channel_t *c, stop_line_t *line) {
+    for (unsigned i = 0; i < 32; ++i) {
         int ch = getchar();
         if (ch == EOF) {
             clearerr(stdin);
-            if (!idle(c)) {
-                status = MICU_IO_ERROR;
-                break;
-            }
-            if (idle_ms &&
-                (uint32_t)esp_timer_get_time() - last >= idle_ms * 1000u) {
-                /* A stop can arrive while the worker settles. Poll input
-                 * once more before committing the maintenance write. */
-                if (!ready && settled(c)) {
-                    ready = true;
-                    continue;
-                }
-                if (!ready ||
-                    send_frame(c, false, frame, sizeof frame) != MICU_SENT) {
-                    c->keepalive_failed = true;
-                    status = MICU_IO_ERROR;
-                    break;
-                }
-                last = c->tx_end_us;
-                ready = false;
-            }
-            vTaskDelay(1);
-        } else if (ch == 3 || ch == '\r' || ch == '\n') {
-            if (used < sizeof line)
-                line[used] = 0;
-            if (ch == 3 || !used ||
-                (used == 3 && (!strcmp(line, "off") || !strcmp(line, "OFF")))) {
-                status = MICU_OK;
-                break;
-            }
-            used = 0;
+            break;
+        }
+        if (ch == 3) {
+            /* Retain cancellation for the report without suppressing the
+             * single release on a still-owned channel. */
+            c->interrupted = true;
+            return true;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (!line->used ||
+                (line->used == 3 && (!memcmp(line->bytes, "off", 3) ||
+                                     !memcmp(line->bytes, "OFF", 3))))
+                return true;
+            line->used = 0;
         } else if (ch == '\b' || ch == 127) {
-            if (used && used < sizeof line)
-                --used;
-        } else if (used < sizeof line) {
-            line[used++] = ch;
+            if (line->used && line->used < sizeof line->bytes)
+                --line->used;
+        } else if (line->used < sizeof line->bytes) {
+            line->bytes[line->used++] = ch;
+        }
+    }
+    return false;
+}
+
+static micu_rx_t observe(void *ctx, const micu_lighting_route_t *route,
+                         uint32_t until_us, uint32_t idle_ms,
+                         micu_frame_t *frame) {
+    channel_t *c = ctx;
+    stop_line_t input = {0};
+    uint32_t last = c->counted ? c->rx_us : c->tx_end_us;
+    bool holding = !until_us;
+    c->testing = true;
+    if (holding) {
+        printf("micu %s waiting for off. Press Enter or type off and press "
+               "Enter.\n",
+               route->name);
+        fflush(stdout);
+    }
+    micu_rx_t rx = MICU_RX_CANCELLED;
+    while (console_current(c->console) && vif_bus_is_open(OWNER, BUS)) {
+        uint32_t now = (uint32_t)esp_timer_get_time();
+        bool end = holding ? stop_requested(c, &input)
+                           : now - c->tx_end_us >= until_us;
+        bool due = !end && idle_ms && now - last >= idle_ms * 1000u;
+        int n = poll_frame(c, frame, end || due ? 0 : 1);
+        if (n) {
+            c->keepalive_failed |= due && n < 0;
+            rx = n > 0 ? MICU_RX_FRAME : MICU_RX_ERROR;
+            break;
+        }
+        if (!end && !due) {
+            bus_stats_t now_stats;
+            if (!healthy(c, &now_stats)) {
+                rx = MICU_RX_ERROR;
+                break;
+            }
+            continue;
+        }
+        if (!settled(c)) {
+            c->keepalive_failed |= due;
+            rx = MICU_RX_ERROR;
+            break;
+        }
+        if (end || stop_requested(c, &input)) {
+            frame->elapsed_us = now - c->tx_end_us;
+            rx = MICU_RX_WINDOW_END;
+            break;
+        }
+        /* TesterPresent reloads only the maintenance interval. RX remains
+         * relative to the original lamp request, including delayed finals. */
+        uint8_t keep[] = {0x80, route->target, 0xf0, 2, 0x3e, 2, 0};
+        keep[6] = kline_checksum(keep, 6);
+        micu_tx_t tx = transmit(c, keep, sizeof keep, &last);
+        if (tx != MICU_SENT) {
+            /* A complete RX may win admission. Inspect it once, without
+             * repeating maintenance or acting on an uncertain write. */
+            c->keepalive_failed = true;
+            rx = tx == MICU_NOT_SENT && poll_frame(c, frame, 0) > 0
+                     ? MICU_RX_FRAME
+                     : MICU_RX_ERROR;
+            break;
         }
     }
     c->testing = false;
-    return status;
+    return rx;
 }
 
 /* The token correlates a trusted operator's response with this invocation.
@@ -422,8 +459,10 @@ micu_status_t micu_vif_lighting(micu_lighting_request_t request,
                                         .release_tx = MICU_NOT_SENT};
         return MICU_CANCELLED;
     }
-    micu_status_t status = micu_lighting_run(&request, &io, testing, out);
+    micu_status_t status = micu_lighting_run(&request, &io, observe, out);
     out->lost = !console_current(channel.console);
+    if (out->lost && out->release_tx == MICU_NOT_SENT)
+        out->release_state = MICU_LIGHT_SKIPPED;
     out->keepalive_failed = channel.keepalive_failed;
     return finish(&channel, status);
 }

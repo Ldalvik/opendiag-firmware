@@ -109,7 +109,8 @@ static micu_tx_t send(void *ctx, bool fast, const uint8_t *p, size_t n) {
     return outcome(e);
 }
 
-static micu_rx_t receive(void *ctx, uint32_t deadline, micu_frame_t *frame) {
+static micu_rx_t receive(void *ctx, micu_window_t window, uint32_t deadline,
+                         micu_frame_t *frame) {
     TEST_ASSERT(cursor < used);
     event_t *e = &events[cursor++];
     TEST_ASSERT_EQUAL_INT(e->deadline * 1000u + e->extra_us, deadline);

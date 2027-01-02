@@ -648,22 +648,31 @@ The token ties the reply to this prompt. It cannot authenticate the operator
 or grant access. Counted requires level 1–3, or 2–3 for DRL. Classic DRL
 requires positive validation.
 
-Each test runs fresh discovery. Classic checks the selected U.S. template
-and repeats the selected wake on a new channel. Counted uses registered
-controllers, reads the entry variant again, then performs fast entry even
-after slow discovery. A selected relay gets its own variant read. A missing
-binding stops the test. A rejected lamp command never selects another lamp.
+Each test runs fresh discovery. OpenDiag requires a complete roster and a
+nonblank gateway ID or a configured fallback. Conflicting primary IDs stop
+the test. A rejected lamp command never selects another lamp.
+
+- Classic chooses the target from the roster and repeats the selected wake
+  on a new channel. A missing template name doesn't block the command.
+  DDE (`35`) or the pair PW (`30`) and relay (`11`) selects the relay for
+  headlights, high beams and parking lights. For DRL, either DDE or PW is
+  enough. Only turn and hazard tests exclude a removed driver link.
+- Counted uses registered controllers. It reads the entry variant again,
+  then performs fast entry even after slow discovery. A selected relay gets
+  its own variant read. The selected target needs a fresh variant match.
 
 After a positive start, press Enter or type `off` and press Enter in the
 same console to return control. Ctrl+C during this wait also requests
-release. Keep the console connected through the final report. Eligible
-sessions send only TesterPresent during the wait, every 2.5 seconds for
-classic gateway actions or 2 seconds for counted fast sessions. A controller
-can end its own test earlier.
+release and reports `channel=cancelled`. Keep the console connected through
+the final report. During the wait, OpenDiag sends TesterPresent every 2.5
+seconds for classic gateway actions or 2 seconds for counted fast sessions.
+A controller can end its own test earlier.
 
-Read `start`, `release`, `channel` and `release_tx` independently. A confirmed
-start transmission followed by a fully quiet, checked window allows one
-cleanup attempt. The start remains uncertain. Lost ownership, a disconnected
+Read `start`, `release`, `channel` and `release_tx` independently. The first
+reply stays provisional during the wait. Duplicate replies can invalidate
+an acknowledgement. A confirmed start transmission followed by silence
+or a bounded set of matching extra replies allows one cleanup attempt on
+the same target. The start remains uncertain. Lost ownership, a disconnected
 console or a damaged reply can prevent release. Acknowledgement confirms a
 diagnostic reply and cannot establish the physical lamp state. Lighting has
 been tested with simulated controllers only.

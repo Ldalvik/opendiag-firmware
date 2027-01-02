@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "esp_timer.h"
 #include "fake_clock.h"
 #include "micu_command.h"
@@ -32,7 +33,9 @@ static struct {
     const char *text;
     bool lighting, disconnect_in_dialog, quiet_start, stop_on_settle;
     unsigned starts, stops, maintenance;
-    int64_t stop_at;
+    int64_t stop_at, duplicate_at, released_at;
+    bool cancel_dialog, repeat_start, repeat_stop, maintenance_race,
+        damaged_tail;
 } peer;
 static channel_t channel;
 static uint32_t generation;
@@ -42,7 +45,7 @@ static int next_input(void) {
         peer.stop_at = 0;
         if (peer.disconnect_in_dialog)
             ++generation;
-        peer.text = "off\n";
+        peer.text = peer.cancel_dialog ? "\003" : "off\n";
     }
     return peer.text && *peer.text ? *peer.text++ : input;
 }
@@ -146,7 +149,9 @@ int vif_bus_ioctl(vif_owner_t owner, vif_bus_t bus, bus_ioctl_t op,
         ++peer.settled;
         if (peer.stop_on_settle)
             peer.text = "off\n";
-        return peer.bad_settle ? BUS_ERR_RX_PENDING : 0;
+        return peer.bad_settle || (peer.damaged_tail && peer.stops)
+                   ? BUS_ERR_RX_PENDING
+                   : 0;
     }
     if (op == BUS_IOCTL_GET_LINK) {
         *(bus_link_t *)out =
@@ -204,6 +209,10 @@ int vif_bus_submit(vif_owner_t owner, vif_bus_t bus, const bus_msg_t *msg,
             TEST_ASSERT_EQUAL_INT(2, p[5]);
             TEST_ASSERT_EQUAL_INT(1, peer.starts);
             TEST_ASSERT_EQUAL_INT(0, peer.stops);
+            if (peer.maintenance_race) {
+                peer.duplicate_at = peer.tx.ended_us;
+                return BUS_ERR_RX_PENDING;
+            }
             ++peer.maintenance;
             return 0;
         }
@@ -211,6 +220,9 @@ int vif_bus_submit(vif_owner_t owner, vif_bus_t bus, const bus_msg_t *msg,
         if (stop) {
             TEST_ASSERT_EQUAL_INT(6, msg->len);
             ++peer.stops;
+            peer.released_at = peer.tx.ended_us;
+            if (peer.repeat_stop)
+                peer.duplicate_at = peer.released_at + 980000;
         } else {
             TEST_ASSERT_EQUAL_INT(13, msg->len);
             TEST_ASSERT_EQUAL_INT(0x30, p[4]);
@@ -219,6 +231,8 @@ int vif_bus_submit(vif_owner_t owner, vif_bus_t bus, const bus_msg_t *msg,
             if (peer.quiet_start)
                 return 0;
             peer.stop_at = peer.tx.ended_us + 4600000;
+            if (peer.repeat_start)
+                peer.duplicate_at = peer.tx.ended_us + 3200000;
         }
         size_t n = stop ? 5 : 6;
         uint8_t b[] = {stop ? 0x81 : 0x82, 0xf0, p[1],
@@ -251,6 +265,12 @@ int vif_bus_recv(vif_owner_t owner, vif_bus_t bus, bus_msg_t *msg,
         input = 3;
     if (wait && peer.fail_read)
         ++peer.stats.rx_io_errors;
+    if (peer.duplicate_at && esp_timer_get_time() >= peer.duplicate_at) {
+        peer.rx = (bus_msg_t){.len = peer.stops ? 5 : 6,
+                              .sequence = peer.seq + 1,
+                              .timestamp_us = (uint32_t)peer.duplicate_at};
+        peer.duplicate_at = 0;
+    }
     if (!peer.rx.len) {
         fake_clock_advance_ms(wait);
         return BUS_ERR_TIMEOUT;
@@ -356,7 +376,8 @@ TEST(only_classic_clean_reads_can_be_settled_empty) {
         peer.bad_settle = i == 1;
         if (i == 2)
             ++peer.stats.rx_bytes;
-        micu_rx_t rx = receive_frame(&channel, 1100000, &frame);
+        micu_rx_t rx =
+            receive_frame(&channel, MICU_WINDOW_DISCOVERY, 1100000, &frame);
         TEST_ASSERT_EQUAL_INT(i ? MICU_RX_ERROR : MICU_RX_SETTLED_EMPTY, rx);
         TEST_ASSERT_EQUAL_INT(i < 2, peer.settled);
         TEST_ASSERT_EQUAL_INT(i == 1 || i == 2 ? MICU_IO_ERROR : MICU_OK,
@@ -379,8 +400,9 @@ TEST(stale_faulted_skipped_and_cancelled_receipts_fail) {
         if (i == 6)
             ++generation;
         micu_frame_t frame;
-        TEST_ASSERT_EQUAL_INT(MICU_RX_ERROR,
-                              receive_frame(&channel, 2000000, &frame));
+        TEST_ASSERT_EQUAL_INT(
+            MICU_RX_ERROR,
+            receive_frame(&channel, MICU_WINDOW_DISCOVERY, 2000000, &frame));
         close_channel(&channel);
         TEST_ASSERT_FALSE(peer.held);
     }
@@ -419,12 +441,14 @@ TEST(counted_expiry_needs_a_poll_and_cannot_be_revived) {
     start_read(MICU_COUNTED);
     fake_clock_advance_ms(2000);
     micu_frame_t frame = {0};
-    TEST_ASSERT_EQUAL_INT(MICU_RX_ERROR,
-                          receive_frame(&channel, 2000000, &frame));
+    TEST_ASSERT_EQUAL_INT(
+        MICU_RX_ERROR,
+        receive_frame(&channel, MICU_WINDOW_DISCOVERY, 2000000, &frame));
     peer.rx = (bus_msg_t){
         .len = 7, .sequence = 1, .timestamp_us = channel.tx_end_us + 2000000};
-    TEST_ASSERT_EQUAL_INT(MICU_RX_ERROR,
-                          receive_frame(&channel, 2000000, &frame));
+    TEST_ASSERT_EQUAL_INT(
+        MICU_RX_ERROR,
+        receive_frame(&channel, MICU_WINDOW_DISCOVERY, 2000000, &frame));
     TEST_ASSERT_EQUAL_INT(7, peer.rx.len);
     TEST_ASSERT_TRUE(release(&channel));
 }
@@ -444,8 +468,9 @@ TEST(queued_receipt_is_judged_by_arrival_time_across_timer_wrap) {
                                   channel.tx_end_us + (i ? 650000 : 642000)};
         fake_clock_advance_ms(10);
         micu_frame_t f = {0};
-        TEST_ASSERT_EQUAL_INT(i ? MICU_RX_ERROR : MICU_RX_FRAME,
-                              receive_frame(&channel, 650000, &f));
+        TEST_ASSERT_EQUAL_INT(
+            i ? MICU_RX_ERROR : MICU_RX_FRAME,
+            receive_frame(&channel, MICU_WINDOW_WIRE, 650000, &f));
         if (!i)
             TEST_ASSERT_EQUAL_INT(642000, f.elapsed_us);
         TEST_ASSERT_EQUAL_INT(0, peer.rx.len);
@@ -501,14 +526,55 @@ TEST(lighting_rejects_stale_incomplete_or_expired_confirmation_before_open) {
     }
 }
 
+static void check_lighting_output(char **args, const char *expected) {
+    FILE *capture = tmpfile();
+    TEST_ASSERT_NOT_NULL(capture);
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    TEST_ASSERT_TRUE(saved >= 0);
+    TEST_ASSERT_TRUE(dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    micu_command(4, args);
+    fflush(stdout);
+    int restored = dup2(saved, STDOUT_FILENO);
+    close(saved);
+    rewind(capture);
+    char text[512];
+    size_t n = fread(text, 1, sizeof text - 1, capture);
+    text[n] = 0;
+    fclose(capture);
+    TEST_ASSERT_TRUE(restored >= 0);
+    const char *dialog = strstr(text, "micu high waiting for off.");
+    TEST_ASSERT_NOT_NULL(dialog);
+    TEST_ASSERT_EQUAL_STRING(expected, dialog);
+}
+
 TEST(shell_lighting_uses_idle_maintenance_without_renewing_the_lamp) {
-    for (int i = 0; i < 3; ++i) {
+    static const char *const reports[] = {
+        "13f target=13 start=acknowledged release=acknowledged channel=closed "
+        "release_tx=sent",
+        "10f target=10 start=acknowledged release=acknowledged channel=closed "
+        "release_tx=sent",
+        "10f target=10 start=uncertain release=skipped channel=lost "
+        "release_tx=not-sent",
+        "10f target=10 start=acknowledged release=acknowledged "
+        "channel=cancelled release_tx=sent",
+        "10f target=10 start=acknowledged release=uncertain channel=closed "
+        "release_tx=sent",
+    };
+    for (size_t i = 0; i < sizeof reports / sizeof reports[0]; ++i) {
         reset();
         peer.text = "00000001 2 1\r\n";
         peer.lighting = peer.replay = true;
         peer.disconnect_in_dialog = i == 2;
+        peer.cancel_dialog = i == 3;
+        peer.repeat_stop = i == 4;
         char *args[] = {"micu", "lighting", i ? "counted" : "classic", "high"};
-        micu_command(4, args);
+        char expected[256];
+        snprintf(expected, sizeof expected,
+                 "micu high waiting for off. Press Enter or type off and press "
+                 "Enter.\nmicu action gateway=%s\n",
+                 reports[i]);
+        check_lighting_output(args, expected);
         TEST_ASSERT_EQUAL_INT(2, peer.opens);
         TEST_ASSERT_EQUAL_INT(2, peer.closes);
         TEST_ASSERT_EQUAL_INT(1, peer.starts);
@@ -543,9 +609,48 @@ TEST(queued_stop_beats_a_due_keepalive) {
         peer.text = during ? NULL : "OFF\n";
         peer.stop_on_settle = during;
         micu_lighting_route_t route = {.name = "high", .target = 0x10};
-        TEST_ASSERT_EQUAL_INT(MICU_OK, testing(&channel, &route, 2000));
+        micu_frame_t frame = {0};
+        TEST_ASSERT_EQUAL_INT(MICU_RX_WINDOW_END,
+                              observe(&channel, &route, 0, 2000, &frame));
         TEST_ASSERT_EQUAL_INT(0, peer.maintenance);
-        TEST_ASSERT_EQUAL_INT(during, peer.settled);
+        /* A stop already queued and one received during settle both
+         * require exactly one clean boundary before release. */
+        TEST_ASSERT_EQUAL_INT(1, peer.settled);
         TEST_ASSERT_EQUAL_INT(MICU_OK, close_channel(&channel));
+    }
+}
+
+TEST(lighting_observes_delayed_finals_and_worker_faults_before_reporting) {
+    for (int mode = 0; mode < 5; ++mode) {
+        reset();
+        peer.text = "00000001 2 1\n";
+        peer.lighting = peer.replay = true;
+        peer.repeat_start = mode == 0;
+        peer.repeat_stop = mode == 1;
+        peer.damaged_tail = mode == 2;
+        peer.cancel_dialog = mode == 3;
+        peer.maintenance_race = mode == 4;
+        micu_lighting_request_t q = {.family = MICU_COUNTED,
+                                     .light = MICU_HIGH};
+        micu_lighting_result_t out;
+        micu_status_t status = micu_vif_lighting(q, &out);
+        TEST_ASSERT_EQUAL_INT(mode == 3 ? MICU_CANCELLED : MICU_IO_ERROR,
+                              status);
+        TEST_ASSERT_EQUAL_INT(1, peer.starts);
+        TEST_ASSERT_EQUAL_INT(1, peer.stops);
+        TEST_ASSERT_EQUAL_INT(mode == 4   ? 0
+                              : mode == 0 ? 1
+                                          : 2,
+                              peer.maintenance);
+        TEST_ASSERT_EQUAL_INT(mode == 4, out.keepalive_failed);
+        TEST_ASSERT_EQUAL_INT(mode == 0 || mode == 4 ? MICU_LIGHT_UNCERTAIN
+                                                     : MICU_LIGHT_ACK,
+                              out.start_state);
+        TEST_ASSERT_EQUAL_INT(mode == 1 || mode == 2 ? MICU_LIGHT_UNCERTAIN
+                                                     : MICU_LIGHT_ACK,
+                              out.release_state);
+        TEST_ASSERT_EQUAL_INT(MICU_SENT, out.release_tx);
+        TEST_ASSERT(esp_timer_get_time() - peer.released_at >= 1500000);
+        TEST_ASSERT_FALSE(peer.held);
     }
 }

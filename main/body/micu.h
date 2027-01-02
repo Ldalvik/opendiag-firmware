@@ -105,8 +105,9 @@ typedef enum {
     MICU_RX_ERROR,
     MICU_RX_FRAME,
     MICU_RX_SETTLED_EMPTY,
-    MICU_RX_ACTION_TIMEOUT, /* Confirmed start TX, full quiet window and
-                             * worker settle. Only one cleanup is possible. */
+    MICU_RX_WINDOW_END, /* Full window or operator stop, guarded by a
+                         * final worker settle on the original claim. */
+    MICU_RX_CANCELLED,
     MICU_RX_SERVICE_FAILED, /* Completed counted service error or empty finish.
                              */
 } micu_rx_t;
@@ -129,6 +130,14 @@ typedef struct {
 bool micu_classic_wake_status(bool slow, const micu_ioctl_result_t *reply,
                               micu_wake_status_t *out);
 
+/* Select receive semantics at the protocol layer. Only discovery reads
+ * use the counted scheduler or the classic empty-read retry. */
+typedef enum {
+    MICU_WINDOW_WIRE,
+    MICU_WINDOW_DISCOVERY,
+    MICU_WINDOW_ACTIVATION,
+} micu_window_t;
+
 /* One synchronous invocation. All frames include their checksum. The transport
  * must reject lost ownership, cancellation, stale RX, and uncertain writes.
  * SETTLED_EMPTY requires a complete clean window and a guarded worker settle.
@@ -138,7 +147,8 @@ typedef struct {
     micu_open_t (*open)(void *ctx, micu_family_t family);
     micu_status_t (*close)(void *ctx);
     micu_tx_t (*send)(void *ctx, bool fast, const uint8_t *bytes, size_t len);
-    micu_rx_t (*receive)(void *ctx, uint32_t deadline_us, micu_frame_t *frame);
+    micu_rx_t (*receive)(void *ctx, micu_window_t window, uint32_t deadline_us,
+                         micu_frame_t *frame);
     /* Success certifies sync, both keys, inverse KB2 echo and inverse address.
      */
     micu_tx_t (*five_baud)(void *ctx, uint8_t address, uint8_t keys[2]);
