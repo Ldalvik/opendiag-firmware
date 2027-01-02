@@ -21,6 +21,9 @@ static vin_status_t obd_kline_status;
 static unsigned j1850_calls;
 static vin_status_t j1850_status;
 static bool abort_j1850;
+static int32_t battery_mv;
+static unsigned contact_calls, contact_elapsed;
+static bool cancel_contact;
 
 void td_setup(void) {
     fake_clock_reset();
@@ -41,12 +44,28 @@ void td_setup(void) {
     j1850_calls = 0;
     j1850_status = VIN_ABSENT;
     abort_j1850 = false;
+    battery_mv = 12600;
+    contact_calls = contact_elapsed = 0;
+    cancel_contact = false;
 }
 static bool current(uint32_t generation) { return live && generation == 12; }
 static bool poll(void *ctx) { return live; }
 bool vif_shell_abort_pending(void) { return abort_pending; }
 static const vin_owner_t owner = {
     .generation = 12, .current = current, .poll = poll};
+
+int32_t vif_vbatt_mv(void) {
+    TEST_ASSERT_TRUE(observe_calls > contact_calls);
+    if (observe_status == VIN_ABSENT)
+        TEST_ASSERT_EQUAL_INT(OPENDIAG_HAS_J1850, j1850_calls);
+    else if (bitrate == 250000)
+        TEST_ASSERT_EQUAL_INT(1, uds_calls);
+    ++contact_calls;
+    fake_clock_advance_ms(contact_elapsed);
+    if (cancel_contact)
+        live = false;
+    return battery_mv;
+}
 
 vin_status_t vin_can_observe(const vin_owner_t *request, bool allow_250,
                              vin_can_observation_t *out) {
@@ -138,6 +157,90 @@ vin_status_t obd_kline_read(const vin_owner_t *request, vin_result_t *out) {
     return obd_kline_status;
 }
 
+TEST(classic_can_requires_fresh_contact_above_7450_mv_when_sensed) {
+    static const struct {
+        int32_t mv;
+        vin_status_t expected;
+    } samples[] = {{12600, VIN_OK},     {-1, VIN_CONTACT},   {0, VIN_CONTACT},
+                   {7449, VIN_CONTACT}, {7450, VIN_CONTACT}, {7451, VIN_OK}};
+    vin_result_t out;
+    can_status = VIN_OK;
+    for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        battery_mv = samples[i].mv;
+        vin_status_t expected =
+            OPENDIAG_HAS_OBD_SENSE ? samples[i].expected : VIN_OK;
+        can_calls = 0;
+        TEST_ASSERT_EQUAL_INT(expected, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(OPENDIAG_HAS_OBD_SENSE ? i + 1 : 0,
+                              contact_calls);
+        TEST_ASSERT_EQUAL_INT(expected == VIN_OK, can_calls);
+        TEST_ASSERT_EQUAL_STRING(expected == VIN_OK ? "1HGEJ6622TA000001" : "",
+                                 out.text);
+    }
+    TEST_ASSERT_EQUAL_INT(0, fake_clock_ms());
+    TEST_ASSERT_EQUAL_INT(0, obd_calls + uds_calls + j1850_calls);
+    TEST_ASSERT_EQUAL_INT(0, kline_calls + obd_kline_calls);
+}
+
+#if OPENDIAG_HAS_OBD_SENSE
+TEST(first_contact_on_kline_follows_generic_discovery) {
+    for (unsigned slow = 0; slow < 2; ++slow) {
+        td_setup();
+        observe_status = slow ? VIN_OK : VIN_ABSENT;
+        bitrate = 250000;
+        battery_mv = 7450;
+        vin_result_t out;
+        TEST_ASSERT_EQUAL_INT(VIN_CONTACT, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(1, contact_calls);
+        TEST_ASSERT_EQUAL_INT(slow, obd_calls);
+        TEST_ASSERT_EQUAL_INT(slow, uds_calls);
+        TEST_ASSERT_EQUAL_INT(!slow && OPENDIAG_HAS_J1850, j1850_calls);
+        TEST_ASSERT_EQUAL_INT(0, can_calls + kline_calls + obd_kline_calls);
+        TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+    }
+}
+
+TEST(contact_obeys_the_original_scan_deadline_and_cancellation) {
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        td_setup();
+        contact_elapsed = timeout ? 60000 : 0;
+        cancel_contact = !timeout;
+        vin_result_t out;
+        TEST_ASSERT_EQUAL_INT(timeout ? VIN_TIMEOUT : VIN_CANCELLED,
+                              vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(1, contact_calls);
+        TEST_ASSERT_EQUAL_INT(0, can_calls + kline_calls + obd_kline_calls);
+        TEST_ASSERT_EQUAL_INT(0, obd_calls + uds_calls + j1850_calls);
+        TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+    }
+}
+
+TEST(disconnect_during_a_failed_contact_takes_priority_before_kline) {
+    bitrate = 250000;
+    battery_mv = -1;
+    cancel_contact = true;
+    vin_result_t out;
+    TEST_ASSERT_EQUAL_INT(VIN_CANCELLED, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(1, contact_calls);
+    TEST_ASSERT_EQUAL_INT(0, kline_calls + obd_kline_calls);
+    TEST_ASSERT_EQUAL_INT(0, out.text[0]);
+}
+
+TEST(contact_time_counts_toward_the_engine_search_deadline) {
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        td_setup();
+        contact_elapsed = 1;
+        elapsed = timeout ? 59999 : 59998;
+        can_status = VIN_OK;
+        vin_result_t out;
+        TEST_ASSERT_EQUAL_INT(timeout ? VIN_TIMEOUT : VIN_OK,
+                              vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(1, can_calls);
+        TEST_ASSERT_EQUAL_STRING(timeout ? "" : "1HGEJ6622TA000001", out.text);
+    }
+}
+#endif
+
 TEST(generic_kline_is_only_after_a_clean_honda_engine_miss) {
     kline_status = VIN_NO_ENGINE;
     obd_kline_status = VIN_OK;
@@ -184,6 +287,7 @@ TEST(only_clean_hds_mode09_and_uds_misses_permit_kline) {
     TEST_ASSERT_EQUAL_INT(1, can_calls);
     TEST_ASSERT_EQUAL_INT(1, kline_calls);
     TEST_ASSERT_EQUAL_INT(1, observe_calls);
+    TEST_ASSERT_EQUAL_INT(OPENDIAG_HAS_OBD_SENSE, contact_calls);
     TEST_ASSERT_EQUAL_INT(1, obd_calls);
     TEST_ASSERT_EQUAL_INT(1, uds_calls);
     TEST_ASSERT_EQUAL_INT(0, j1850_calls);
@@ -248,6 +352,7 @@ TEST(observed_250_uses_generic_can_without_a_500k_hds_open) {
     obd_status = VIN_OK;
     vin_result_t out;
     TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, contact_calls);
     TEST_ASSERT_EQUAL_INT(0, can_calls);
     TEST_ASSERT_EQUAL_INT(1, obd_calls);
     TEST_ASSERT_EQUAL_INT(0, kline_calls);
@@ -264,6 +369,7 @@ TEST(quiet_can_skips_can_readers_but_faults_do_not_fallback) {
     td_setup();
     observe_status = VIN_IO_ERROR;
     TEST_ASSERT_EQUAL_INT(VIN_IO_ERROR, vin_read(&owner, &out));
+    TEST_ASSERT_EQUAL_INT(0, contact_calls);
     TEST_ASSERT_EQUAL_INT(0, can_calls);
     TEST_ASSERT_EQUAL_INT(0, obd_calls);
     TEST_ASSERT_EQUAL_INT(0, uds_calls);
@@ -294,6 +400,7 @@ TEST(only_a_clean_j1850_miss_can_yield_to_honda_kline) {
         j1850_status = terminal[i];
         vin_result_t out;
         TEST_ASSERT_EQUAL_INT(j1850_status, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(0, contact_calls);
         TEST_ASSERT_EQUAL_INT(1, j1850_calls);
         TEST_ASSERT_EQUAL_INT(0, kline_calls);
         TEST_ASSERT_EQUAL_STRING(
@@ -357,6 +464,7 @@ TEST(uds_success_follows_clean_mode09_at_both_observed_rates) {
         uds_status = VIN_OK;
         vin_result_t out;
         TEST_ASSERT_EQUAL_INT(VIN_OK, vin_read(&owner, &out));
+        TEST_ASSERT_EQUAL_INT(!slow && OPENDIAG_HAS_OBD_SENSE, contact_calls);
         TEST_ASSERT_EQUAL_INT(!slow, can_calls);
         TEST_ASSERT_EQUAL_INT(1, obd_calls);
         TEST_ASSERT_EQUAL_INT(1, uds_calls);

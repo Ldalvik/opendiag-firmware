@@ -398,6 +398,7 @@ esp_err_t vif_pin_release_all(vif_owner_t owner);
 /** @brief True while any connector pin is energised, whoever holds it. */
 bool vif_any_pin_active(void);
 
+/** @brief Battery voltage in mV, or a negative value if unavailable. */
 int32_t vif_vbatt_mv(void);
 int32_t vif_hs_vsense_mv(void);
 

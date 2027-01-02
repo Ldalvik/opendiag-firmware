@@ -58,7 +58,7 @@ so.
 | :--- | :--- | :--- |
 | `CV dddd` | Calibrate the Voltage to dd.dd volts | |
 | `CV 0000` | restore CV value to factory setting | |
-| `RV` | Read the input Voltage | ✅ |
+| `RV` | Read the input voltage (`?` if unavailable) | ✅ |
 
 ### Other
 

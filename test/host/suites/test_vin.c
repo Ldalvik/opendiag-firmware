@@ -3,6 +3,12 @@
 #include "td_test.h"
 #include "vin.h"
 
+TEST(failed_contact_reports_how_to_retry) {
+    TEST_ASSERT_EQUAL_STRING(
+        "Check vehicle power, cable and ignition, then retry",
+        vin_status_name(VIN_CONTACT));
+}
+
 TEST(valid_counted_vins_are_terminated) {
     static const char *const examples[] = {"1HGEJ6622TA000001",
                                            "1M8GDM9AXKP042788"};

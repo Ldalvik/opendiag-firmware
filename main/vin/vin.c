@@ -63,7 +63,8 @@ const char *vin_status_name(vin_status_t status) {
         [VIN_UNRESOLVED] = "Honda CAN system blocks K-Line discovery",
         [VIN_CONFLICT] = "Conflicting or stale diagnostic traffic",
         [VIN_TIMEOUT] = "VIN read timed out",
-        [VIN_ABSENT] = "No OBD VIN response"};
+        [VIN_ABSENT] = "No OBD VIN response",
+        [VIN_CONTACT] = "Check vehicle power, cable and ignition, then retry"};
     return (unsigned)status < sizeof(names) / sizeof(names[0]) && names[status]
                ? names[status]
                : "VIN read failed";

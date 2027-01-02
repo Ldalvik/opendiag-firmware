@@ -1178,15 +1178,14 @@ static void elm327_at_command_handler(elm327_ctx_t *e, const char *cmd) {
         e->settings.can_auto_format = true;
         elm327_send_string(e, "OK\r");
     } else if (strcmp(cmd, "RV") == 0) {
-#if OPENDIAG_HAS_OBD_SENSE
-        char voltstr[8];
-        float volt = vif_vbatt_mv() / 1000.0f;
-        snprintf(voltstr, sizeof(voltstr), "%0.1fV\r", volt);
-        elm327_send_string(e, voltstr);
-#else
-        /* No battery sense on this board: refuse, never guess a voltage. */
-        elm327_send_string(e, "?\r");
-#endif
+        int32_t mv = OPENDIAG_HAS_OBD_SENSE ? vif_vbatt_mv() : -1;
+        if (mv < 0) {
+            elm327_send_string(e, "?\r");
+        } else {
+            char voltstr[8];
+            snprintf(voltstr, sizeof(voltstr), "%0.1fV\r", mv / 1000.0f);
+            elm327_send_string(e, voltstr);
+        }
     } else if (strncmp(cmd, "PROGV", 5) == 0) {
         rc = at_set_programing_voltage(e, &cmd[5]);
         if (rc) {

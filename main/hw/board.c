@@ -34,6 +34,7 @@
 #endif
 
 #if OPENDIAG_HAS_OBD_SENSE
+#define VBATT_ADC_CHANNEL ADC_CHANNEL_1
 static adc_oneshot_unit_handle_t adc1_handle;
 static adc_cali_handle_t adc1_cal_handle;
 static uint8_t board_id;
@@ -199,7 +200,7 @@ void board_setup(void) {
     ESP_ERROR_CHECK(
         adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_0, &config));
     ESP_ERROR_CHECK(
-        adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_1, &config));
+        adc_oneshot_config_channel(adc1_handle, VBATT_ADC_CHANNEL, &config));
     ESP_ERROR_CHECK(
         adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_8, &config));
 
@@ -388,10 +389,17 @@ esp_err_t board_calibration_set(const char *name, int32_t value) {
 }
 
 #if OPENDIAG_HAS_OBD_SENSE
+static esp_err_t board_adc_try_read_ch(int ch, int *mv) {
+    int raw;
+    esp_err_t err = adc_oneshot_read(adc1_handle, ch, &raw);
+    if (err != ESP_OK)
+        return err;
+    return adc_cali_raw_to_voltage(adc1_cal_handle, raw, mv);
+}
+
 static int board_adc_read_ch(int ch) {
     int val;
-    ESP_ERROR_CHECK(adc_oneshot_read(adc1_handle, ch, &val));
-    ESP_ERROR_CHECK(adc_cali_raw_to_voltage(adc1_cal_handle, val, &val));
+    ESP_ERROR_CHECK(board_adc_try_read_ch(ch, &val));
     return val;
 }
 
@@ -400,7 +408,7 @@ static int board_adc_read_boardid(void) {
 }
 
 static int board_adc_read_vbatt(void) {
-    return board_adc_read_ch(ADC_CHANNEL_1);
+    return board_adc_read_ch(VBATT_ADC_CHANNEL);
 }
 
 static int board_adc_read_hs_vsense(void) {
@@ -415,11 +423,14 @@ int32_t board_get_vbatt(void) {
 #if !OPENDIAG_HAS_OBD_SENSE
     return -1;
 #else
-    int i;
     int adc_val = 0;
 
-    for (i = 0; i < ADC_NUM_SAMPLES; i++) {
-        adc_val += board_adc_read_vbatt();
+    /* Never apply the battery calibration to a partial average. */
+    for (int i = 0; i < ADC_NUM_SAMPLES; i++) {
+        int sample;
+        if (board_adc_try_read_ch(VBATT_ADC_CHANNEL, &sample) != ESP_OK)
+            return -1;
+        adc_val += sample;
     }
     adc_val = adc_val / ADC_NUM_SAMPLES;
 

@@ -284,7 +284,10 @@ static void version_command(int argc, char **argv) {
  */
 static void vbatt_command(int argc, char **argv) {
     int32_t val = vif_vbatt_mv();
-    printf("VBATT: %" PRId32 " mV\n", val);
+    if (val < 0)
+        puts("VBATT unavailable");
+    else
+        printf("VBATT: %" PRId32 " mV\n", val);
 }
 
 /**

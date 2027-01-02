@@ -15,6 +15,7 @@ typedef struct {
     const vin_owner_t *owner;
     int64_t deadline;
     bool cancelled, expired;
+    bool contact_checked;
 } scan_t;
 
 static bool poll(void *ctx) {
@@ -26,6 +27,21 @@ static bool poll(void *ctx) {
                           !scan->owner->poll(scan->owner->ctx);
     }
     return !scan->cancelled;
+}
+
+/* VEHICLE.APP 8A4C checks property 80 before the first engine search.
+ * The direct provider requires READ_VBATT > 7450 mV. The standalone
+ * command has no retry prompt, so a failed check ends this scan. */
+static vin_status_t classic_contact(scan_t *scan) {
+    if (!OPENDIAG_HAS_OBD_SENSE || scan->contact_checked)
+        return VIN_OK;
+    int32_t mv = vif_vbatt_mv();
+    if (!poll(scan))
+        return VIN_CANCELLED;
+    if (mv <= 7450)
+        return VIN_CONTACT;
+    scan->contact_checked = true;
+    return VIN_OK;
 }
 
 static vin_status_t read_can_or_j1850(const vin_owner_t *owner,
@@ -41,6 +57,9 @@ static vin_status_t read_can_or_j1850(const vin_owner_t *owner,
     if (status != VIN_OK)
         return status;
     if (seen.bitrate == 500000) {
+        status = classic_contact(owner->ctx);
+        if (status != VIN_OK)
+            return status;
         status = honda_can_read_observed(&seen, out);
         /* HDS retains its complete engine selection and K-Line blockers.
          * Missing VIN, rejection, partial transfer and faults stop here. */
@@ -73,7 +92,9 @@ vin_status_t vin_read(const vin_owner_t *owner, vin_result_t *out) {
     vin_status_t status = read_can_or_j1850(&request, &candidate);
     /* Generic absence and HDS engine absence remain different results. */
     if (status == VIN_ABSENT && poll(&scan)) {
-        status = honda_kline_read(&request, &candidate);
+        status = classic_contact(&scan);
+        if (status == VIN_OK)
+            status = honda_kline_read(&request, &candidate);
         if (status == VIN_NO_ENGINE && poll(&scan))
             status = obd_kline_read(&request, &candidate);
     }

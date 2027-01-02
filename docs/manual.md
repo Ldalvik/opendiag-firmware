@@ -523,7 +523,7 @@ for the list of commands.
 | `trace j2534 on` / `trace j2534 off` | Copy the J2534 lines to this console: each request answered (with its wire sequence), each message queued, received, echoed or sent (with its channel and handle), each held read answered or timed out, and every CAN frame received (`bus rx`) or transmitted (`bus tx`), with its identifier, 3 digits for a standard frame and 8 for an extended one. A transmit that failed is `bus tx failed`. Warnings print whether or not it is on: a frame dropped for a bad CRC, header or unknown length, a receive ring overflow (once for each report to the host, with the number of messages dropped), frames lost by the bus driver before they reached the ring (once for each report to the host), a partial frame or request discarded after 2 s without input, and a request that does not decode. Same rules as `trace elm327` |
 | `elmtrace on` / `elmtrace off` | Deprecated: the same switch as `trace elm327`. Still accepted, and prints a notice each time it is used |
 | `ctrl <command>` | Run a [control command](#control-commands) |
-| `vin` | Show the VIN’s model and year codes. The scan tries classic Honda, Mode 09 and UDS on CAN. If both CAN rates are quiet, supported boards listen for J1850 PWM then VPW before requesting Mode 09 on a detected bus. Eligible scans continue to Honda and Mode 09 K-Line. |
+| `vin` | Show the VIN’s model and year codes. The scan tries classic Honda, Mode 09 and UDS on CAN. If both CAN rates are quiet, supported boards listen for J1850 PWM then VPW before requesting Mode 09 on a detected bus. Eligible scans continue to Honda and Mode 09 K-Line. On boards with battery sensing, the scan stops unless the voltage reads above 7.45 V before the first classic Honda engine search. |
 | `vin show` | Read and display the full VIN |
 | `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven. Only one CAN at a time. A reset goes back to `obd` |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
@@ -531,7 +531,7 @@ for the list of commands.
 | `ble forget` | Forget every paired phone |
 | `vif` | Show open buses, energised pins, and who holds each |
 | `rxstat` / `rxstat clear` | Show how the CAN receive path is coping: the interrupt queue, each open J2534 channel's buffer, and how long the link task took. `clear` zeroes the timing marks. See [Receive buffering](j2534.md#receive-buffering-and-batched-reads) |
-| `vbatt` | Show the vehicle battery voltage |
+| `vbatt` | Show the vehicle battery voltage or report that the reading is unavailable |
 | `reboot` | Restart the adapter |
 | `reboot dl` | Restart into firmware-download mode |
 

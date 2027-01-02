@@ -521,10 +521,15 @@ TEST(at_rv_reports_the_battery_voltage_to_one_decimal) {
     elm_echo_off();
 
     fake_board_set_vbatt_mv(12600);
+#if OPENDIAG_HAS_OBD_SENSE
     TEST_ASSERT_EQUAL_STRING("12.6V\r" ELM_PROMPT, elm_ask("ATRV\r"));
 
     fake_board_set_vbatt_mv(9040);
     TEST_ASSERT_EQUAL_STRING("9.0V\r" ELM_PROMPT, elm_ask("ATRV\r"));
+
+    fake_board_set_vbatt_mv(-1);
+#endif
+    TEST_ASSERT_EQUAL_STRING("?\r" ELM_PROMPT, elm_ask("ATRV\r"));
 }
 
 /* ------------------------------------------------------------------ *
