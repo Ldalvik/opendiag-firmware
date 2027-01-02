@@ -22,6 +22,7 @@ typedef enum {
     VIN_ABSENT,  /* Generic reader completed only clean empty/unsupported
                     exchanges. */
     VIN_CONTACT, /* Classic HDS could not confirm vehicle power. */
+    VIN_GATEWAY, /* Confirmed CAN gateway, no engine identified. */
 } vin_status_t;
 
 typedef struct {

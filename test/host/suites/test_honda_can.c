@@ -326,6 +326,26 @@ TEST(raw304_other_service_completions_restart_the_native_read_window) {
     vin(14, 0);
     run(VIN_OK);
 }
+TEST(gateway_requires_c000_confirmation_without_extra_requests_or_waits) {
+    for (unsigned confirmed = 0; confirmed < 2; ++confirmed) {
+        td_setup();
+        background();
+        unsigned tx = discovery();
+        event(2, tx, RX(0xef), (uint8_t[8]){2, 0x7e});
+        tx = request(0xef, 0xc000);
+        if (confirmed)
+            pdu(tx, 0xef, (uint8_t[]){0x62, 0xc0, 0, 1}, 4);
+        else
+            pdu(tx, 0xef, (uint8_t[]){0x7f, 0x22, 0x31}, 3);
+        run(confirmed ? VIN_GATEWAY : VIN_NO_ENGINE);
+        TEST_ASSERT_EQUAL_INT(2, sent);
+        TEST_ASSERT_EQUAL_INT(event_count, event_next);
+        /* One 350 ms inventory window and five 1 ms frame events. */
+        TEST_ASSERT_EQUAL_INT(355, esp_timer_get_time() / 1000);
+        TEST_ASSERT_EQUAL_INT(2, closes);
+        TEST_ASSERT_FALSE(held);
+    }
+}
 TEST(a_terminal_identity_negative_advances_but_never_retries_that_operation) {
     background();
     unsigned tx = discovery();

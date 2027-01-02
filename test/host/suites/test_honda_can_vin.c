@@ -181,14 +181,16 @@ TEST(failed_identity_and_classification_never_request_a_vin) {
     }
 }
 
-TEST(f190_missing_unavailable_and_invalid_never_broaden_the_search) {
+TEST(a_gateway_cannot_override_a_missing_unavailable_or_invalid_f190) {
     const vin_status_t statuses[] = {VIN_MISSING, VIN_MISSING, VIN_UNAVAILABLE,
                                      VIN_INVALID};
     for (unsigned i = 0; i < 4; ++i) {
         td_setup();
         addresses[0] = 14;
-        address_count = 1;
+        addresses[1] = 0xef;
+        address_count = 2;
         tag(14, 0x2600);
+        tag(0xef, 0xc000);
         read_step(14, 0x2600, 5, 5, VIN_OK);
         step_t *step = read_step(14, 0xf190, 21, 1, VIN_OK);
         step->data[0] = i == 0 ? 0 : i == 1 ? 255 : 17;
@@ -222,8 +224,48 @@ TEST(each_non_engine_blocker_stops_kline_after_its_first_identity_hit) {
             ++j;
         }
         read_step(address, dids[i][j], i < 2 ? 12 : 4, i < 2 ? 12 : 1, VIN_OK);
-        run(VIN_UNRESOLVED);
+        run(address == 0xef ? VIN_GATEWAY : VIN_UNRESOLVED);
     }
+}
+
+TEST(fuel_cell_evidence_precedes_a_gateway_in_either_reply_order) {
+    for (unsigned first = 0; first < 2; ++first) {
+        td_setup();
+        addresses[first] = 0xef;
+        addresses[1 - first] = 0x15;
+        address_count = 2;
+        for (unsigned i = 0; i < address_count; ++i)
+            tag(addresses[i], addresses[i] == 0xef ? 0xc000 : 0x2801);
+        run(VIN_UNRESOLVED);
+        TEST_ASSERT_EQUAL_INT(0, classifications);
+    }
+}
+
+TEST(gateway_only_applies_after_the_selected_engine_id_misses) {
+    for (unsigned found = 0; found < 2; ++found) {
+        td_setup();
+        addresses[0] = 0xef;
+        addresses[1] = 14;
+        address_count = 2;
+        tag(0xef, 0xc000);
+        tag(14, 0x2600);
+        read_step(14, 0x2600, 5, found, found ? VIN_OK : VIN_UNAVAILABLE);
+        if (found)
+            vin(14);
+        run(found ? VIN_OK : VIN_GATEWAY);
+        TEST_ASSERT_EQUAL_INT(found, classifications);
+    }
+}
+
+TEST(a_fuel_cell_engine_tag_survives_a_selected_id_miss_with_a_gateway) {
+    addresses[0] = 0xd2;
+    addresses[1] = 0xef;
+    address_count = 2;
+    tag(0xd2, 0x3100);
+    tag(0xef, 0xc000);
+    read_step(0xd2, 0x3100, 5, 0, VIN_UNAVAILABLE);
+    run(VIN_UNRESOLVED);
+    TEST_ASSERT_EQUAL_INT(0, classifications);
 }
 
 TEST(aima2_discriminator_and_earlier_clear_hits_do_not_block_kline) {
@@ -260,10 +302,11 @@ TEST(unrecognized_addresses_and_clean_empty_inventories_are_engine_misses) {
 }
 
 TEST(a_new_read_does_not_inherit_an_engine_tag_or_blocker) {
-    addresses[0] = 0xef;
-    address_count = 1;
+    addresses[0] = addresses[1] = 0xef;
+    address_count = 2;
     tag(0xef, 0xc000);
-    run(VIN_UNRESOLVED);
+    miss(0xef, 0xc000);
+    run(VIN_GATEWAY);
     address_count = 0;
     run(VIN_NO_ENGINE);
 }

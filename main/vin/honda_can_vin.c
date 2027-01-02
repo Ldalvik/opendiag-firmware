@@ -7,7 +7,7 @@
 typedef struct {
     uint16_t did;
     uint8_t address, offset, width;
-    bool blocks_kline;
+    bool fuel_cell;
 } engine_t;
 
 /* VEHICLE.APP AAF0: type priority is independent of response order.
@@ -58,7 +58,7 @@ static vin_status_t identify(const honda_can_vin_io_t *io, uint8_t address,
 }
 
 static vin_status_t check_kline(const honda_can_vin_io_t *io, uint8_t address,
-                                bool *blocked) {
+                                bool *fuel_cell, bool *gateway) {
     static const struct {
         uint8_t address, clear_prefix;
         uint16_t did[6];
@@ -91,8 +91,12 @@ static vin_status_t check_kline(const honda_can_vin_io_t *io, uint8_t address,
                 return status;
             /* First hit classifies this occurrence. AIMA2 shares 2801
              * with fuel-cell systems; byte 11 equal to 4 clears this gate. */
-            if (j >= rules[i].clear_prefix && !(shared && data[11] == 4))
-                *blocked = true;
+            if (j < rules[i].clear_prefix || (shared && data[11] == 4))
+                break;
+            if (address == 0xef)
+                *gateway = true;
+            else
+                *fuel_cell = true;
             break;
         }
         break;
@@ -114,7 +118,7 @@ vin_status_t honda_can_vin_read(const honda_can_vin_io_t *io,
         return status;
     if (count > sizeof(addresses))
         return VIN_INVALID;
-    bool blocked = false;
+    bool fuel_cell = false, gateway = false;
     for (size_t i = 0; i < count; ++i) {
         bool tagged = false;
         for (size_t j = 0; j < sizeof(tags); ++j) {
@@ -127,12 +131,12 @@ vin_status_t honda_can_vin_read(const honda_can_vin_io_t *io,
             if (status != VIN_OK)
                 return status;
             tags[j] = addresses[i];
-            blocked |= engine->blocks_kline;
+            fuel_cell |= engine->fuel_cell;
             tagged = true;
             break;
         }
         if (!tagged) {
-            status = check_kline(io, addresses[i], &blocked);
+            status = check_kline(io, addresses[i], &fuel_cell, &gateway);
             if (status != VIN_OK)
                 return status;
         }
@@ -158,5 +162,9 @@ vin_status_t honda_can_vin_read(const honda_can_vin_io_t *io,
         return status == VIN_OK ? honda_can_vin_decode(field, length, out)
                                 : status;
     }
-    return blocked ? VIN_UNRESOLVED : VIN_NO_ENGINE;
+    /* VEHICLE.APP checks fuel-cell tags at B8E5 before CANGW at B8FB,
+     * only after engine identification misses, regardless of reply order. */
+    if (fuel_cell)
+        return VIN_UNRESOLVED;
+    return gateway ? VIN_GATEWAY : VIN_NO_ENGINE;
 }

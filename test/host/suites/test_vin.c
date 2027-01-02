@@ -9,6 +9,11 @@ TEST(failed_contact_reports_how_to_retry) {
         vin_status_name(VIN_CONTACT));
 }
 
+TEST(gateway_reports_an_engine_miss_without_prompting_for_a_vin) {
+    TEST_ASSERT_EQUAL_STRING("CAN gateway detected. No engine ECU identified.",
+                             vin_status_name(VIN_GATEWAY));
+}
+
 TEST(valid_counted_vins_are_terminated) {
     static const char *const examples[] = {"1HGEJ6622TA000001",
                                            "1M8GDM9AXKP042788"};

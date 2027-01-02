@@ -64,7 +64,8 @@ const char *vin_status_name(vin_status_t status) {
         [VIN_CONFLICT] = "Conflicting or stale diagnostic traffic",
         [VIN_TIMEOUT] = "VIN read timed out",
         [VIN_ABSENT] = "No OBD VIN response",
-        [VIN_CONTACT] = "Check vehicle power, cable and ignition, then retry"};
+        [VIN_CONTACT] = "Check vehicle power, cable and ignition, then retry",
+        [VIN_GATEWAY] = "CAN gateway detected. No engine ECU identified."};
     return (unsigned)status < sizeof(names) / sizeof(names[0]) && names[status]
                ? names[status]
                : "VIN read failed";

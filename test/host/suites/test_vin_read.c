@@ -303,6 +303,7 @@ TEST(all_can_terminal_outcomes_end_the_scan) {
                                      VIN_IO_ERROR,
                                      VIN_BUSY,
                                      VIN_UNRESOLVED,
+                                     VIN_GATEWAY,
                                      VIN_CONFLICT,
                                      VIN_TIMEOUT};
     for (unsigned i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
@@ -311,6 +312,7 @@ TEST(all_can_terminal_outcomes_end_the_scan) {
         vin_result_t out;
         TEST_ASSERT_EQUAL_INT(can_status, vin_read(&owner, &out));
         TEST_ASSERT_EQUAL_INT(0, kline_calls);
+        TEST_ASSERT_EQUAL_INT(0, obd_kline_calls + j1850_calls);
         TEST_ASSERT_EQUAL_INT(0, obd_calls);
         TEST_ASSERT_EQUAL_INT(0, uds_calls);
         if (can_status != VIN_OK)
