@@ -125,6 +125,7 @@ typedef enum {
     CMD_FIVE_BAUD,
     CMD_FAST_INIT,
     CMD_STOP_COMM,
+    CMD_SETTLE,
 } kline_cmd_t;
 
 /**
@@ -245,6 +246,7 @@ static struct {
     bus_tx_control_t *req_control;
     bus_tx_control_t *active_control;
     bus_rx_epoch_t rx_epoch;
+    uint32_t settle_sequence;
     bus_init_t req_init;
     int result;
 
@@ -254,6 +256,13 @@ static struct {
     /* Live state, task-owned. */
     uint32_t active_baud; /**< UART rate; slow init may detect a new one. */
     bus_link_t link;
+    bool (*micu_current)(uint32_t generation);
+    uint32_t micu_generation, micu_sequence;
+    int64_t micu_key_end_us; /**< Nonzero only while returning inverse KB2. */
+    /* Lost evidence survives a flush, a gap and a statistics reset. Only
+     * discovery and the worker's explicit settle require a clean claim. */
+    bool rx_uncertain;
+    bool wake_echo;
     kline_keybytes_t keys;
     int64_t last_bus_us; /**< Last byte seen or driven, either direction. */
     int64_t tx_end_us;   /**< End of the most recent transmission. */
@@ -288,6 +297,13 @@ static struct {
 static bool command_blocked(void) {
     return __atomic_load_n(&g.command_timed_out, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&g.uart_tx_unresolved, __ATOMIC_ACQUIRE);
+}
+
+static bool micu_live(void) {
+    return !g.micu_current ||
+           (!command_blocked() &&
+            !__atomic_load_n(&g.stop_requested, __ATOMIC_ACQUIRE) &&
+            g.micu_current(g.micu_generation));
 }
 
 /* The mutex is created on the first open. Reading the counters of a bus that
@@ -420,7 +436,10 @@ static void tx_pin_to_uart(void) {
  *         the partial message. Used where what is in flight is known to
  *         predate what is about to happen. */
 static void rx_discard(void) {
-    uart_flush_input(KLINE_UART);
+    if (uart_flush_input(KLINE_UART) != ESP_OK) {
+        g.stats.rx_io_errors++;
+        g.rx_uncertain = true;
+    }
     g.uart_pending_pos = 0;
     g.uart_pending_len = 0;
     g.asm_len = 0;
@@ -443,6 +462,10 @@ static bool uart_fill(TickType_t wait) {
         uart_read_bytes(KLINE_UART, g.uart_pending, sizeof(g.uart_pending), 0);
     if (n == 0 && wait)
         n = uart_read_bytes(KLINE_UART, g.uart_pending, 1, wait);
+    if (n < 0) {
+        g.stats.rx_io_errors++;
+        g.rx_uncertain = true;
+    }
     if (n <= 0) {
         return false;
     }
@@ -459,6 +482,17 @@ static bool uart_receive(TickType_t wait) {
     uart_fill(wait);
     uart_events();
     return g.uart_pending_pos < g.uart_pending_len;
+}
+
+/* A complete frame can already be on the caller's queue even when the
+ * UART is empty. Compare the last consumed epoch at the physical edge.
+ * A short or corrupt frame never publishes an epoch, hence the latch. */
+static bool micu_quiet(void) {
+    uint32_t sequence =
+        g.active_control ? g.active_control->rx_sequence : g.micu_sequence;
+    return !uart_receive(0) && !g.asm_len && !g.rx_invalid &&
+           !g.pending_status && !g.rx_uncertain &&
+           bus_rx_sequence(&g.rx_epoch) == sequence && micu_live();
 }
 
 /* ------------------------------------------------------------------ *
@@ -586,7 +620,8 @@ static bool detect_sync_baud(int64_t addr_end, uint32_t slack_ms,
             }
         }
 
-        if (count == KLINE_SYNC_CAPTURE_MAX || now_us() >= capture_deadline) {
+        if (!micu_live() || count == KLINE_SYNC_CAPTURE_MAX ||
+            now_us() >= capture_deadline) {
             break;
         }
 
@@ -631,6 +666,7 @@ static void asm_push(uint8_t b, int64_t when) {
          * Whatever this is, it is not one message; start over rather than
          * hold a buffer full of it. */
         g.stats.rx_too_long++;
+        g.rx_uncertain = true;
         g.asm_len = 0;
         g.asm_start_us = when;
         g.asm_buf[g.asm_len++] = b;
@@ -698,6 +734,7 @@ static bool asm_complete(bool gap_elapsed, kline_frame_t *out) {
         /* One or two bytes and then silence. A line settling after an
          * initialisation, or an ECU that gave up mid-message. */
         g.stats.rx_short++;
+        g.rx_uncertain = true;
         g.asm_len = 0;
         return false;
     }
@@ -711,6 +748,7 @@ validate:
     if ((g.cfg.checksum_rx || g.cfg.frame_mode == BUS_KLINE_FRAME_DISCOVERY) &&
         !checksum_ok) {
         g.stats.rx_bad_checksum++;
+        g.rx_uncertain = true;
         if (g.cfg.checksum_rx) {
             g.asm_len = 0;
             return false;
@@ -784,6 +822,7 @@ static void uart_event(const uart_event_t *ev) {
          * clause 6.10 puts a buffer overflow: on the first message after it,
          * so the application knows a gap preceded what it is holding. */
         g.stats.rx_overrun++;
+        g.rx_uncertain = true;
         bus_rx_lost(&g.rx_epoch, bus_rx_next(&g.rx_epoch));
         g.pending_status |= BUS_RX_BUFFER_OVERFLOW;
         rx_discard();
@@ -791,6 +830,8 @@ static void uart_event(const uart_event_t *ev) {
         break;
     case UART_BREAK:
         g.stats.rx_break++;
+        if (!g.wake_echo)
+            g.rx_uncertain = true;
         g.pending_status |= BUS_RX_BREAK;
         break;
     case UART_FRAME_ERR:
@@ -798,6 +839,8 @@ static void uart_event(const uart_event_t *ev) {
         /* Nearly always the wrong baud rate, which is what makes this worth
          * a counter of its own rather than a share of the checksum errors. */
         g.stats.rx_frame_err++;
+        if (!g.wake_echo)
+            g.rx_uncertain = true;
         rx_fault();
         break;
     default:
@@ -881,7 +924,7 @@ static bool rx_raw_byte(int64_t deadline_us, uint8_t *out) {
         int64_t left = deadline_us - now_us();
         TickType_t ticks;
 
-        if (left <= 0) {
+        if (left <= 0 || !micu_live() || (g.micu_current && g.rx_uncertain)) {
             return false;
         }
 
@@ -994,12 +1037,14 @@ static void publish_loopback(const uint8_t *data, size_t len) {
 static int wait_before_tx(bool p3_only) {
     for (;;) {
         kline_frame_t frame;
-        if (bus_tx_cancelled(g.active_control))
+        if (!micu_live() || bus_tx_cancelled(g.active_control))
             return BUS_ERR_CANCELLED;
         if (rx_drain(&frame)) {
             publish(&frame);
             continue;
         }
+        if (g.micu_current && (g.rx_uncertain || g.asm_len))
+            return BUS_ERR_RX_PENDING;
         if (g.active_control && g.active_control->check_rx &&
             bus_rx_sequence(&g.rx_epoch) != g.active_control->rx_sequence)
             return BUS_ERR_RX_PENDING;
@@ -1095,11 +1140,16 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
         return BUS_ERR_NOT_READY;
 
     if (wait) {
+        if (g.micu_current &&
+            (!g.active_control || !g.active_control->check_rx))
+            return BUS_ERR_BAD_ARG;
         rc = wait_before_tx((flags & BUS_TX_WAIT_P3_MIN_ONLY) != 0);
         if (rc)
             return rc;
     }
 
+    if (g.micu_current && !micu_quiet())
+        return BUS_ERR_RX_PENDING;
     rc = bus_tx_admit(g.active_control, bus_rx_sequence(&g.rx_epoch), now_us());
     if (rc)
         return rc;
@@ -1110,14 +1160,13 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
         xQueueReset(g.rx_q);
     }
 
-    /* Anything unframed at this point predates the request, and so does
-     * anything the status flags were describing: they say what happened to
-     * the bytes that were just thrown away. Carrying a break raised by a
-     * 5 baud address word into the first reply of the session that followed
-     * it is not a warning, it is noise. */
-    uart_events();
-    rx_discard();
-    g.pending_status = 0;
+    /* Generic clients discard unframed traffic at the write boundary.
+     * Discovery verified silence above and must not flush late input. */
+    if (!g.micu_current) {
+        uart_events();
+        rx_discard();
+        g.pending_status = 0;
+    }
     kline_tx_t tx = {
         .data = buf,
         .len = len,
@@ -1128,6 +1177,20 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
         rc = tx_collect_echo(&tx, 0);
         if (rc)
             break;
+        if (!micu_live() || (g.micu_current && g.rx_uncertain)) {
+            rc = BUS_ERR_TX_FAILED;
+            break;
+        }
+        if (g.micu_key_end_us) {
+            /* Counted sets both W4 limits to 50 ms. Allow one dispatch
+             * tick and include time spent checking the UART and owner. */
+            int64_t delay = now_us() - g.micu_key_end_us;
+            if (delay < W_TO_US(g.cfg.w4_min) ||
+                delay > W_TO_US(g.cfg.w4_max + portTICK_PERIOD_MS)) {
+                rc = BUS_ERR_INIT;
+                break;
+            }
+        }
 
         if (uart_write_bytes(KLINE_UART, &buf[i], 1) != 1) {
             rc = BUS_ERR_TX_FAILED;
@@ -1153,6 +1216,8 @@ static int tx_once(const uint8_t *buf, size_t len, bool wait, uint32_t flags) {
     if (!rc)
         rc = tx_finish_echo(&tx);
     g.tx = NULL;
+    if (!rc && (!micu_live() || (g.micu_current && g.rx_uncertain)))
+        rc = BUS_ERR_TX_FAILED;
     if (rc)
         rx_discard();
 
@@ -1229,23 +1294,28 @@ static void init_set_level(bool high) {
  * one would, which is also why the ELM327's AT IIA documents itself as using
  * the byte "exactly as provided".
  */
-static void send_5baud_address(uint8_t addr) {
+static int send_5baud_address(uint8_t addr) {
     const TickType_t bit = pdMS_TO_TICKS(KLINE_5BAUD_BIT_MS);
 
     tx_pin_to_gpio();
-
-    init_set_level(false);
-    vTaskDelay(bit);
-
-    for (int i = 0; i < 8; i++) {
-        init_set_level(((addr >> i) & 1u) != 0);
+    /* Logging and pin routing can yield before the first falling edge. */
+    if (g.micu_current && !micu_quiet()) {
+        tx_pin_to_uart();
+        return BUS_ERR_RX_PENDING;
+    }
+    for (int i = 0; i < 10; i++) {
+        if (!micu_live()) {
+            init_set_level(true);
+            tx_pin_to_uart();
+            return BUS_ERR_CANCELLED;
+        }
+        bool high = i == 9 || (i && ((addr >> (i - 1)) & 1u));
+        init_set_level(high);
         vTaskDelay(bit);
     }
 
-    init_set_level(true);
-    vTaskDelay(bit);
-
     tx_pin_to_uart();
+    return micu_live() ? 0 : BUS_ERR_CANCELLED;
 }
 
 /** @brief Bus idle owed before an initialisation pattern, microseconds.
@@ -1257,6 +1327,20 @@ static int64_t init_idle_us(void) {
     uint32_t ms = g.cfg.w0_min > g.cfg.w5_min ? g.cfg.w0_min : g.cfg.w5_min;
 
     return W_TO_US(ms);
+}
+
+/* Only break/framing events from driving the wake pattern are expected.
+ * Drain those events here, before looking for the first valid byte. */
+static bool discard_wake_echo(void) {
+    rx_discard();
+    if (!g.micu_current)
+        return true;
+    g.wake_echo = true;
+    uart_events();
+    g.wake_echo = false;
+    g.pending_status &= ~BUS_RX_BREAK;
+    g.rx_invalid = false;
+    return !g.rx_uncertain && micu_live();
 }
 
 /**
@@ -1291,15 +1375,19 @@ static int init_5baud(const bus_init_t *in) {
      * a tester makes a working vehicle look dead. J2534 lets an application
      * set this to zero and take that risk deliberately. */
     delay_until_us(g.last_bus_us + init_idle_us());
-    rx_discard();
+    if (!in->micu_wake)
+        rx_discard();
 
     ESP_LOGI(TAG, "5 baud init, address %02X", in->address);
-    send_5baud_address(in->address);
+    int rc = send_5baud_address(in->address);
+    if (rc)
+        return rc;
     addr_end = now_us();
 
     /* Our own address word came back through the loopback as two seconds of
      * framing errors. None of it is a message. */
-    rx_discard();
+    if (!discard_wake_echo())
+        return BUS_ERR_INIT;
 
     /* W1: $55 is not merely a marker. Clause 5.1.5.2.2 requires the tester
      * to recognise the communication rate from its alternating bits. Capture
@@ -1310,6 +1398,10 @@ static int init_5baud(const bus_init_t *in) {
         return BUS_ERR_INIT;
     }
 
+    if (in->micu_wake && (detected_baud < 10192 || detected_baud > 10608 ||
+                          sync_start < addr_end ||
+                          sync_start - addr_end > W_TO_US(g.cfg.w1_max)))
+        return BUS_ERR_INIT;
     configured_baud = g.active_baud;
     bt = byte_time_at_baud(detected_baud);
     sync_at = sync_start + bt;
@@ -1324,7 +1416,15 @@ static int init_5baud(const bus_init_t *in) {
         return BUS_ERR_INIT;
     }
 
-    rx_discard(); /* discard any old-rate UART interpretation */
+    if (in->micu_wake) {
+        /* The edge detector and the UART can both see the same sync. */
+        if (uart_receive(0) && g.uart_pending[g.uart_pending_pos++] != 0x55)
+            return BUS_ERR_INIT;
+        if (!micu_quiet())
+            return BUS_ERR_INIT;
+    } else {
+        rx_discard(); /* discard any old-rate UART interpretation */
+    }
 
     ESP_LOGI(TAG, "sync 55 selected %" PRIu32 " baud (configured %" PRIu32 ")",
              detected_baud, configured_baud);
@@ -1349,6 +1449,11 @@ static int init_5baud(const bus_init_t *in) {
     }
     kb2_at = now_us();
     g.stats.last_w3_us = span_us(kb1_at, kb2_at, bt);
+    if (in->micu_wake &&
+        ((kb1 != 0x8f && kb2 != 0x8f) ||
+         g.stats.last_w2_us > W_TO_US(g.cfg.w2_max) ||
+         g.stats.last_w3_us > W_TO_US(g.cfg.w3_max) || !micu_quiet()))
+        return BUS_ERR_INIT;
 
     if (!kline_decode_keybytes(kb1, kb2, &keys)) {
         /* Not a pair this tester recognises. Reported, not refused: J2534
@@ -1367,9 +1472,10 @@ static int init_5baud(const bus_init_t *in) {
     if (g.cfg.five_baud_mod == BUS_FIVE_BAUD_STD_INIT ||
         g.cfg.five_baud_mod == BUS_FIVE_BAUD_INV_KB2) {
         delay_until_us(kb2_at + W_TO_US(g.cfg.w4_min));
-
         b = (uint8_t)~kb2;
-        int rc = tx_once(&b, 1, false, 0);
+        g.micu_key_end_us = in->micu_wake ? kb2_at : 0;
+        rc = tx_once(&b, 1, false, 0);
+        g.micu_key_end_us = 0;
         if (rc)
             return rc;
     }
@@ -1384,6 +1490,8 @@ static int init_5baud(const bus_init_t *in) {
         if (!rx_raw_byte(from + W_TO_US(g.cfg.w4_max + slack), &b)) {
             ESP_LOGW(TAG, "no inverted address from the ECU");
             g.stats.init_no_addr++;
+            if (in->micu_wake)
+                return BUS_ERR_INIT;
         } else {
             g.stats.last_w4_us = span_us(from, now_us(), bt);
 
@@ -1391,10 +1499,17 @@ static int init_5baud(const bus_init_t *in) {
                 ESP_LOGW(TAG, "ECU answered address %02X, asked for %02X",
                          (uint8_t)~b, in->address);
                 g.stats.init_no_addr++;
+                if (in->micu_wake)
+                    return BUS_ERR_INIT;
             }
         }
     }
 
+    if (in->micu_wake) {
+        delay_until_us(g.last_bus_us + P_TO_US(g.cfg.p1_max));
+        if (g.stats.last_w4_us > W_TO_US(g.cfg.w4_max) || !micu_quiet())
+            return BUS_ERR_INIT;
+    }
     g.keys = keys;
     g.link.variant = (uint8_t)keys.variant;
     g.link.key[0] = kb1;
@@ -1443,11 +1558,16 @@ static int init_fast(bus_init_t *io) {
     }
 
     delay_until_us(g.last_bus_us + W_TO_US(g.cfg.tidle));
-    rx_discard();
+    if (!io->micu_wake)
+        rx_discard();
 
     ESP_LOGI(TAG, "fast init");
 
     tx_pin_to_gpio();
+    if (io->micu_wake && !micu_quiet()) {
+        tx_pin_to_uart();
+        return BUS_ERR_RX_PENDING;
+    }
     t0 = now_us();
     init_set_level(false);
     delay_until_us(t0 + W_TO_US(g.cfg.tinil));
@@ -1456,10 +1576,12 @@ static int init_fast(bus_init_t *io) {
     tx_pin_to_uart();
 
     /* The low pulse reads as a break, and the release as a framing error. */
-    rx_discard();
+    if (!discard_wake_echo())
+        return BUS_ERR_INIT;
     g.pending_status = 0;
 
     io->reply_len = 0;
+    io->tx_end_us = 0;
     if (io->msg_len) {
         n = frame_for_tx(io->msg, io->msg_len, io->tx_flags, msg);
         /* Raw initialization does not generate a normal TX indication. */
@@ -1468,6 +1590,7 @@ static int init_fast(bus_init_t *io) {
         if (rc) {
             return rc;
         }
+        io->tx_end_us = (uint32_t)g.tx_end_us;
         if (io->raw_response)
             g.stats.tx_msgs++;
     }
@@ -1577,6 +1700,17 @@ static int do_init(kline_cmd_t which, bus_init_t *io) {
     if (__atomic_load_n(&g.uart_tx_unresolved, __ATOMIC_ACQUIRE))
         return BUS_ERR_NOT_READY;
 
+    if (io->micu_wake && !io->micu_current)
+        return BUS_ERR_BAD_ARG;
+    if (g.micu_current &&
+        (!io->micu_wake || g.micu_current != io->micu_current ||
+         g.micu_generation != io->micu_generation))
+        return BUS_ERR_CANCELLED;
+    g.micu_current = io->micu_wake ? io->micu_current : NULL;
+    g.micu_generation = io->micu_generation;
+    g.micu_sequence = io->micu_sequence;
+    if (!micu_live())
+        return BUS_ERR_CANCELLED;
     g.stats.init_attempts++;
     memset(&g.link, 0, sizeof(g.link));
     memset(&g.keys, 0, sizeof(g.keys));
@@ -1588,7 +1722,8 @@ static int do_init(kline_cmd_t which, bus_init_t *io) {
          * before trying again. Charging that to the failure rather than to
          * the next attempt keeps the caller from having to know about it. */
         g.last_bus_us = now_us();
-        rx_discard();
+        if (!io->micu_wake)
+            rx_discard();
         return rc;
     }
 
@@ -1605,7 +1740,7 @@ static int do_init(kline_cmd_t which, bus_init_t *io) {
         g.tx_answered = true;
 
     link_established();
-    if (which != CMD_FAST_INIT || !io->raw_response) {
+    if (!io->micu_wake && (which != CMD_FAST_INIT || !io->raw_response)) {
         rx_discard();
     }
     g.pending_status = 0;
@@ -1620,7 +1755,7 @@ static int do_stop_comm(void) {
         return 0;
     }
 
-    if (g.link.variant == KLINE_VARIANT_KWP) {
+    if (g.link.variant == KLINE_VARIANT_KWP && !g.micu_current) {
         /* Clause 5.2. ISO 9141-2 has no equivalent; there the ECU simply
          * times out at P3max. */
         msg[n++] = 0xC1;
@@ -1683,6 +1818,23 @@ static bool wait_frame(int64_t deadline_us, kline_frame_t *out) {
     return rx_service(deadline_us, out, false) == 1;
 }
 
+/* A queue timeout cannot distinguish silence from a partial message, UART
+ * fault or an unread batch. Check on the owning worker and preserve any
+ * complete frame for the caller. The caller also compares error and byte
+ * counters across its entire observation window. */
+static int settle_rx(uint32_t sequence) {
+    kline_frame_t frame;
+    if (rx_drain(&frame)) {
+        publish(&frame);
+        return BUS_ERR_RX_PENDING;
+    }
+    if (!micu_live() || command_blocked() || g.rx_uncertain ||
+        g.pending_status || g.rx_invalid || g.asm_len ||
+        bus_rx_sequence(&g.rx_epoch) != sequence)
+        return BUS_ERR_RX_PENDING;
+    return 0;
+}
+
 static void kline_task(void *arg) {
     (void)arg;
 
@@ -1735,6 +1887,9 @@ static void kline_task(void *arg) {
             break;
         case CMD_STOP_COMM:
             g.result = do_stop_comm();
+            break;
+        case CMD_SETTLE:
+            g.result = settle_rx(g.settle_sequence);
             break;
         }
 
@@ -1888,6 +2043,10 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     __atomic_store_n(&g.stop_requested, false, __ATOMIC_RELEASE);
 
     cfg_defaults(&g.cfg);
+    g.micu_current = NULL;
+    g.rx_uncertain = false;
+    g.wake_echo = false;
+    g.uart_pending_pos = g.uart_pending_len = 0;
     __atomic_store_n(&g.pending_inits, 0, __ATOMIC_RELEASE);
     g.command_pending = false;
     __atomic_store_n(&g.command_timed_out, false, __ATOMIC_RELEASE);
@@ -1961,14 +2120,13 @@ static esp_err_t kline_open(const bus_cfg_t *cfg) {
     xSemaphoreGive(g.api_lock);
     return ESP_OK;
 
-fail:
-    {
-        esp_err_t cleanup = kline_release();
-        if (cleanup != ESP_OK) {
-            ESP_LOGE(TAG, "startup cleanup incomplete: %s",
-                     esp_err_to_name(cleanup));
-        }
+fail: {
+    esp_err_t cleanup = kline_release();
+    if (cleanup != ESP_OK) {
+        ESP_LOGE(TAG, "startup cleanup incomplete: %s",
+                 esp_err_to_name(cleanup));
     }
+}
     xSemaphoreGive(g.api_lock);
     return err;
 }
@@ -2291,23 +2449,21 @@ static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
     switch (id) {
     case BUS_IOCTL_FIVE_BAUD_INIT:
     case BUS_IOCTL_FAST_INIT: {
-        bus_init_t io;
-
-        if (in) {
-            io = *(const bus_init_t *)in;
-        } else {
-            memset(&io, 0, sizeof(io));
-        }
-        if (io.address == 0) {
-            io.address = KLINE_INIT_ADDR_OBD;
-        }
-
         xSemaphoreTake(g.api_lock, portMAX_DELAY);
         if (command_blocked()) {
             xSemaphoreGive(g.api_lock);
             return BUS_ERR_NOT_READY;
         }
-        g.req_init = io;
+        /* The worker owns its copy through completion, even on timeout.
+         * Populate it under the API lock without a second full stack copy. */
+        if (in) {
+            memcpy(&g.req_init, in, sizeof(g.req_init));
+        } else {
+            memset(&g.req_init, 0, sizeof(g.req_init));
+        }
+        if (!g.req_init.address) {
+            g.req_init.address = KLINE_INIT_ADDR_OBD;
+        }
         /* Two seconds of address word, W0 before it, W1 after, and margin. */
         rc = run_cmd(id == BUS_IOCTL_FIVE_BAUD_INIT ? CMD_FIVE_BAUD
                                                     : CMD_FAST_INIT,
@@ -2318,6 +2474,15 @@ static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
         xSemaphoreGive(g.api_lock);
         return rc;
     }
+
+    case BUS_IOCTL_KLINE_SETTLE:
+        if (!in || out)
+            return BUS_ERR_BAD_ARG;
+        xSemaphoreTake(g.api_lock, portMAX_DELAY);
+        g.settle_sequence = *(const uint32_t *)in;
+        rc = run_cmd(CMD_SETTLE, pdMS_TO_TICKS(1000));
+        xSemaphoreGive(g.api_lock);
+        return rc;
 
     case BUS_IOCTL_STOP_COMM:
         xSemaphoreTake(g.api_lock, portMAX_DELAY);
@@ -2348,6 +2513,7 @@ static int kline_ioctl(bus_ioctl_t id, const void *in, void *out) {
         g.link.address = KLINE_INIT_ADDR_OBD;
         g.link.baud = g.active_baud;
         g.link.connected = true;
+        g.micu_current = NULL;
         n = kline_default_wakeup(v, def, sizeof(def));
         if (n) {
             memcpy(g.cfg.periodic, def, n);

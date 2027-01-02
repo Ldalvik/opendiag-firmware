@@ -789,6 +789,12 @@ static bool vif_owner_service(vif_owner_t owner) {
 
 bool vif_shell_service(void) { return vif_owner_service(VIF_OWNER_SHELL); }
 
+bool vif_shell_abort_pending(void) {
+    /* Same nonblocking observation as the link's abort hook. The owning
+     * thread can be waiting on the worker, so do not service claims here. */
+    return g.recover_req[VIF_OWNER_SHELL] || g.release_req[VIF_OWNER_SHELL];
+}
+
 /* ------------------------------------------------------------------ *
  * Buses
  * ------------------------------------------------------------------ */

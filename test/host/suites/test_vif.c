@@ -1216,6 +1216,7 @@ TEST(a_link_already_on_its_default_is_still_rebuilt) {
  * ------------------------------------------------------------------ */
 
 TEST(recovering_releases_every_claim_and_restores_the_default) {
+    TEST_ASSERT_FALSE(vif_shell_abort_pending());
     set_frontend(&frontend_b);
     vif_bus_open(VIF_OWNER_LINK, VIF_BUS_CAN, &can500);
     vif_pin_set(VIF_OWNER_SHELL, OBD_PIN_HS, VIF_PIN_VOLTAGE, 12000);
@@ -1233,7 +1234,9 @@ TEST(recovering_releases_every_claim_and_restores_the_default) {
     TEST_ASSERT_EQUAL_INT(1, fake_board_hs_state(OBD_PIN_HS));
 
     TEST_ASSERT_TRUE(vif_link_service());
+    TEST_ASSERT_TRUE(vif_shell_abort_pending());
     TEST_ASSERT_TRUE(vif_shell_service());
+    TEST_ASSERT_FALSE(vif_shell_abort_pending());
 
     /* Asking again once it is done finds nothing to do. */
     TEST_ASSERT_FALSE(vif_shell_service());

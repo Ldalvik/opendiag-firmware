@@ -1,6 +1,12 @@
 include(${CMAKE_CURRENT_LIST_DIR}/firmware.cmake)
 
 idf_component_register(SRCS main.c
+                            body/micu.c
+                            body/micu_catalog.c
+                            body/micu_codec.c
+                            body/micu_roster.c
+                            body/micu_vif.c
+                            shell/micu_command.c
                             transport/usb_cdc.c
                             transport/ble_uart.c
                             transport/comm_iface.c

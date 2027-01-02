@@ -37,6 +37,7 @@ static int uart_injected_event;
 static int uart_error_after_data;
 static bool uart_omit_data_events;
 static void (*uart_read_hook)(TickType_t wait);
+static bool fail_uart_read, fail_uart_flush;
 
 esp_err_t gpio_set_level(gpio_num_t pin, uint32_t value) {
     if (pin == PIN_KLINE_nSILENT)
@@ -97,12 +98,16 @@ esp_err_t uart_set_parity(uart_port_t port, uart_parity_t parity) {
     return ESP_OK;
 }
 esp_err_t uart_flush_input(uart_port_t port) {
+    if (fail_uart_flush)
+        return ESP_FAIL;
     uart_rx_len = 0;
     uart_batch_ready_us = 0;
     return ESP_OK;
 }
 int uart_read_bytes(uart_port_t port, void *buf, uint32_t length,
                     TickType_t wait) {
+    if (fail_uart_read)
+        return -1;
     if (uart_read_hook)
         uart_read_hook(wait);
     if (uart_batch_ready_us && now_us() < uart_batch_ready_us)
@@ -186,6 +191,7 @@ void td_setup(void) {
     uart_error_after_data = 0;
     uart_omit_data_events = false;
     uart_read_hook = NULL;
+    fail_uart_read = fail_uart_flush = false;
     l_line_level = 0;
     memset(&g, 0, sizeof(g));
     install_result = config_result = delete_result = ESP_OK;
@@ -452,6 +458,35 @@ static void queue_previous_reply(void) {
     publish(&f);
 }
 
+TEST(kline_settle_preserves_unread_frames_and_requires_the_current_sequence) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_BAD_ARG,
+                          kline_ioctl(BUS_IOCTL_KLINE_SETTLE, NULL, NULL));
+    TEST_ASSERT_EQUAL_INT(0, settle_rx(0));
+    /* KWP carries its own size. An ISO 9141 reply would still be a
+     * fragment here until the inter-byte gap has elapsed. */
+    const uint8_t reply[] = {0x81, 0xf0, 0x46, 0xc1, 0x78};
+    g.cfg.frame_mode = BUS_KLINE_FRAME_ISO14230;
+    stage_uart_reply(reply, sizeof reply);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+    kline_frame_t frame;
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueReceive(g.rx_q, &frame, 0));
+    TEST_ASSERT_EQUAL_INT(sizeof reply, frame.len);
+    TEST_ASSERT_EQUAL_MEM(reply, frame.data, sizeof reply);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+    TEST_ASSERT_EQUAL_INT(0, settle_rx(frame.sequence));
+}
+
+TEST(kline_settle_rejects_partial_bytes_and_uart_faults) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    stage_uart_reply(previous_reply, 1);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+    TEST_ASSERT_EQUAL_INT(1, g.asm_len);
+    uart_event(&(uart_event_t){.type = UART_FRAME_ERR});
+    TEST_ASSERT_EQUAL_INT(0, g.asm_len);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+}
+
 TEST(kline_request_boundary_discards_replies_queued_during_the_quiet_wait) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
     uart_immediate_echo = true;
@@ -620,9 +655,219 @@ TEST(fast_init_no_response_preserves_uart_reply_for_normal_receive) {
     init.no_response = true;
     TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
     TEST_ASSERT_EQUAL_INT(0, init.reply_len);
+    TEST_ASSERT_EQUAL_INT((uint32_t)g.tx_end_us, init.tx_end_us);
+    TEST_ASSERT_TRUE(init.tx_end_us != 0);
     kline_frame_t frame;
     TEST_ASSERT_EQUAL_INT(1, rx_service(now_us() + 100000, &frame, true));
     TEST_ASSERT_EQUAL_MEM(previous_reply, frame.data, frame.len);
+}
+
+static int64_t console_expires;
+
+static bool micu_current(uint32_t generation) {
+    return generation == 7 && now_us() < console_expires;
+}
+
+static bus_init_t micu_init(void) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    g.cfg.k_line_only = false;
+    g.cfg.frame_mode = BUS_KLINE_FRAME_ISO14230;
+    console_expires = INT64_MAX;
+    init_test_echo = true;
+    init_test_request_len = 5;
+    return (bus_init_t){.address = 0x46,
+                        .micu_wake = true,
+                        .micu_current = micu_current,
+                        .micu_generation = 7,
+                        .no_response = true,
+                        .raw_response = true,
+                        .tx_flags = BUS_TX_NO_CHECKSUM,
+                        .msg_len = 5,
+                        .msg = {0x81, 0x46, 0xf0, 0x81, 0x38}};
+}
+
+TEST(caller_managed_close_cannot_inject_a_generic_stop) {
+    bus_init_t init = micu_init();
+    TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
+    g.link.variant = KLINE_VARIANT_KWP;
+    unsigned before = uart_tx_count;
+    TEST_ASSERT_EQUAL_INT(0, do_stop_comm());
+    TEST_ASSERT_FALSE(g.link.connected);
+    TEST_ASSERT_EQUAL_INT(before, uart_tx_count);
+}
+
+TEST(micu_wake_rejects_a_reply_published_ahead_of_its_command) {
+    bus_init_t init = micu_init();
+    queue_previous_reply();
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, do_init(CMD_FAST_INIT, &init));
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, do_init(CMD_FIVE_BAUD, &init));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+    kline_frame_t frame;
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueReceive(g.rx_q, &frame, 0));
+    init.micu_sequence = frame.sequence;
+    TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
+}
+
+TEST(micu_read_error_cannot_turn_into_a_settled_empty_window) {
+    bus_init_t init = micu_init();
+    TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
+    fail_uart_read = true;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+    fail_uart_read = false;
+    TEST_ASSERT_EQUAL_INT(1, g.stats.rx_io_errors);
+    kline_reset_stats();
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, settle_rx(0));
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, do_init(CMD_FIVE_BAUD, &init));
+}
+
+TEST(micu_flush_failure_blocks_start_communication) {
+    bus_init_t init = micu_init();
+    fail_uart_flush = true;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_INIT, do_init(CMD_FAST_INIT, &init));
+    TEST_ASSERT_EQUAL_INT(1, g.stats.rx_io_errors);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+    TEST_ASSERT_FALSE(g.link.connected);
+}
+
+TEST(micu_disconnect_during_idle_prevents_wake) {
+    bus_init_t init = micu_init();
+    console_expires = now_us() + 150000;
+    capture_edges = true;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, do_init(CMD_FAST_INIT, &init));
+    capture_edges = false;
+    for (unsigned i = 0; i < edge_count; i++)
+        TEST_ASSERT_EQUAL_INT(PIN_KLINE_TX == edges[i].pin, edges[i].level);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+TEST(micu_disconnect_during_address_releases_both_lines) {
+    bus_init_t init = micu_init();
+    console_expires = now_us() + 550000;
+    capture_edges = true;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_CANCELLED, do_init(CMD_FIVE_BAUD, &init));
+    capture_edges = false;
+    TEST_ASSERT_TRUE(edge_count > 2 && edge_count < 21);
+    TEST_ASSERT_EQUAL_INT(1, edges[edge_count - 2].level);
+    TEST_ASSERT_EQUAL_INT(0, l_line_level);
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
+}
+
+static int micu_write(void) {
+    bus_tx_control_t control;
+    bus_tx_prepare(&control, 0);
+    control.check_rx = true;
+    g.active_control = &control;
+    int rc = tx_message(current_request, sizeof current_request, true, 0);
+    g.active_control = NULL;
+    return rc;
+}
+
+TEST(micu_partial_and_corrupt_replies_block_the_next_write) {
+    bus_init_t init = micu_init();
+    TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
+    stage_uart_reply(previous_reply, 1);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, micu_write());
+    kline_frame_t frame;
+    TEST_ASSERT_FALSE(asm_complete(true, &frame));
+    TEST_ASSERT_EQUAL_INT(1, g.stats.rx_short);
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_RX_PENDING, micu_write());
+    TEST_ASSERT_EQUAL_INT(init.msg_len, uart_tx_count);
+}
+
+TEST(micu_disconnect_during_p3_blocks_the_next_write) {
+    bus_init_t init = micu_init();
+    TEST_ASSERT_EQUAL_INT(0, do_init(CMD_FAST_INIT, &init));
+    console_expires = now_us() + 20000;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_CANCELLED, micu_write());
+    TEST_ASSERT_EQUAL_INT(init.msg_len, uart_tx_count);
+}
+
+TEST(micu_disconnect_during_p4_stops_the_remaining_bytes) {
+    bus_init_t init = micu_init();
+    console_expires = now_us() + 352000;
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_TX_FAILED, do_init(CMD_FAST_INIT, &init));
+    TEST_ASSERT_EQUAL_INT(1, uart_tx_count);
+}
+
+/* The first notify clears the old capture. At the next one present the
+ * same sync byte to the GPIO edge detector and the UART. */
+static unsigned micu_notifies, micu_handshake_bytes;
+static uint8_t micu_inverse;
+static bool delay_inverse;
+
+static uint32_t micu_sync(void) {
+    if (++micu_notifies == 1)
+        return 0;
+    uint32_t start = (uint32_t)now_us() + 50000;
+    for (unsigned i = 0; i < KLINE_SYNC_EDGE_COUNT; i++)
+        g.sync_edge_us[i] = start + i * 96;
+    g.sync_edge_count = KLINE_SYNC_EDGE_COUNT;
+    fake_clock_advance_ms(51);
+    uart_rx_data[uart_rx_len++] = 0x55;
+    driver_notify_take_hook = NULL;
+    return 1;
+}
+
+static void micu_keys(TickType_t wait) {
+    if (delay_inverse && g.micu_key_end_us) {
+        fake_clock_advance_ms(2);
+        delay_inverse = false;
+    }
+    if (!wait || uart_rx_len)
+        return;
+    const uint8_t response[] = {0xda, 0x8f, micu_inverse};
+    TEST_ASSERT_TRUE(micu_handshake_bytes < sizeof response);
+    fake_clock_advance_ms(8);
+    uart_rx_data[uart_rx_len++] = response[micu_handshake_bytes++];
+}
+
+static int micu_slow(bool counted, uint8_t inverse, bool late) {
+    bus_init_t init = micu_init();
+    g.cfg.w5_min = counted ? 300 : 700;
+    g.cfg.w4_min = counted ? 50 : 25;
+    g.cfg.p3_min = counted ? 0 : 110;
+    g.cfg.p4_min = counted ? 0 : 10;
+    init_test_request_len = 1;
+    micu_handshake_bytes = micu_notifies = 0;
+    micu_inverse = inverse;
+    delay_inverse = late;
+    driver_notify_take_hook = micu_sync;
+    uart_read_hook = micu_keys;
+    capture_edges = true;
+    int rc = do_init(CMD_FIVE_BAUD, &init);
+    capture_edges = false;
+    TEST_ASSERT_EQUAL_INT(21, edge_count);
+    const unsigned address[] = {0, 0, 1, 1, 0, 0, 0, 1, 0, 1};
+    for (unsigned i = 0; i < 10; i++) {
+        TEST_ASSERT_EQUAL_INT(address[i], edges[2 * i + 1].level);
+        TEST_ASSERT_EQUAL_INT(!address[i], edges[2 * i + 2].level);
+    }
+    TEST_ASSERT_EQUAL_INT(!rc, g.link.connected);
+    if (!rc) {
+        TEST_ASSERT_EQUAL_INT(0xda, init.key[0]);
+        TEST_ASSERT_EQUAL_INT(0x8f, init.key[1]);
+        TEST_ASSERT_EQUAL_INT(1, uart_tx_count);
+        TEST_ASSERT_EQUAL_INT(0x70, init_test_sent[0]);
+        TEST_ASSERT_TRUE(edges[1].time >= W_TO_US(g.cfg.w5_min));
+    }
+    return rc;
+}
+
+TEST(micu_classic_five_baud_handshake) {
+    TEST_ASSERT_EQUAL_INT(0, micu_slow(false, 0xb9, false));
+}
+
+TEST(micu_counted_five_baud_handshake) {
+    TEST_ASSERT_EQUAL_INT(0, micu_slow(true, 0xb9, false));
+}
+
+TEST(micu_five_baud_rejects_wrong_inverse_address) {
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_INIT, micu_slow(true, 0xb8, false));
+}
+
+TEST(micu_counted_rechecks_w4_at_the_write_boundary) {
+    TEST_ASSERT_EQUAL_INT(BUS_ERR_INIT, micu_slow(true, 0xb9, true));
+    TEST_ASSERT_EQUAL_INT(0, uart_tx_count);
 }
 
 TEST(fast_init_kwp_preserves_a_coalesced_following_message) {

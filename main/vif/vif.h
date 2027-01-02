@@ -157,6 +157,9 @@ void vif_shell_bind(void);
  */
 bool vif_shell_service(void);
 
+/* Read-only from a bus worker. The shell services the request itself. */
+bool vif_shell_abort_pending(void);
+
 /* ------------------------------------------------------------------ *
  * The link
  * ------------------------------------------------------------------ */

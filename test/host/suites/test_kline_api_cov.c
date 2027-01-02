@@ -1911,9 +1911,19 @@ TEST(fast_init_ioctl_establishes_a_link_on_the_worker) {
     TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
     uart_read_hook = stop_worker_on_read;
     TEST_ASSERT_EQUAL_INT(0, kline_ioctl(BUS_IOCTL_FAST_INIT, NULL, NULL));
+    TEST_ASSERT_EQUAL_INT(KLINE_INIT_ADDR_OBD, g.req_init.address);
     TEST_ASSERT_EQUAL_INT(1, g.stats.init_attempts);
     TEST_ASSERT_EQUAL_INT(1, g.stats.init_ok);
     TEST_ASSERT_EQUAL_INT(1, driver_task_exits);
+}
+
+TEST(fast_init_ioctl_accepts_the_same_input_and_output_buffer) {
+    TEST_ASSERT_EQUAL_INT(ESP_OK, kline_open(NULL));
+    uart_read_hook = stop_worker_on_read;
+    bus_init_t init = {0};
+    TEST_ASSERT_EQUAL_INT(0, kline_ioctl(BUS_IOCTL_FAST_INIT, &init, &init));
+    TEST_ASSERT_EQUAL_INT(KLINE_INIT_ADDR_OBD, init.address);
+    TEST_ASSERT_EQUAL_INT(1, g.stats.init_ok);
 }
 
 /* ------------------------------------------------------------------ *

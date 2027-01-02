@@ -298,6 +298,10 @@ typedef enum {
      * a protocol variant.
      */
     BUS_IOCTL_ASSUME_LINK,
+
+    /** K-Line only. Drain pending RX on the worker without waiting for
+     * more bytes. in: const uint32_t *last_consumed_sequence. */
+    BUS_IOCTL_KLINE_SETTLE,
 } bus_ioctl_t;
 
 /** Longest message a periodic transmission may carry. The ELM327's AT WM
@@ -325,6 +329,12 @@ typedef struct {
 
     bool raw_response; /**< Return bytes without interpreting key bytes. */
     bool no_response;  /**< Complete after the pulse and request. */
+    bool micu_wake;    /**< Guard the body handshake and close locally. */
+    /* Copied by value for the life of the claim. This callback runs on
+     * the K-Line worker with the calling thread blocked inside the driver. */
+    bool (*micu_current)(uint32_t generation);
+    uint32_t micu_generation;
+    uint32_t micu_sequence; /**< Last frame consumed before this wake. */
     uint32_t tx_flags;
 
     /* Out. */
@@ -332,6 +342,7 @@ typedef struct {
     uint8_t reply[BUS_INIT_MSG_MAX]; /**< Fast init response. */
     size_t reply_len;
     uint32_t reply_timestamp_us;
+    uint32_t tx_end_us; /**< Fast init request completion for raw clients. */
 } bus_init_t;
 
 /**
@@ -364,10 +375,11 @@ typedef struct {
     uint32_t rx_msgs; /* Complete messages handed to a caller. */
     uint32_t rx_bytes;
     uint32_t rx_bad_checksum;
-    uint32_t rx_short;    /* Too few bytes to be a message. */
-    uint32_t rx_too_long; /* Past what the protocol allows. */
-    uint32_t rx_dropped;  /* Good messages lost: the queue was full. */
-    uint32_t rx_overrun;  /* Bytes lost before the driver read them. */
+    uint32_t rx_short;     /* Too few bytes to be a message. */
+    uint32_t rx_too_long;  /* Past what the protocol allows. */
+    uint32_t rx_dropped;   /* Good messages lost: the queue was full. */
+    uint32_t rx_overrun;   /* Bytes lost before the driver read them. */
+    uint32_t rx_io_errors; /* Failed UART reads or flushes. */
     uint32_t rx_break;
     uint32_t rx_frame_err; /* Bad stop bit or symbol: usually the wrong rate. */
     uint32_t rx_suppressed; /* Answers to our own periodic messages. */

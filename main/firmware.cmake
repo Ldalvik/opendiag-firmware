@@ -17,6 +17,7 @@ set(OPENDIAG_FW_DIRS
     bus/can
     bus/kline
     bus/j1850
+    body
     hw
     shell
     util

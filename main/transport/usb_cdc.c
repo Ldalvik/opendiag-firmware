@@ -21,7 +21,8 @@
 #define TUSB_DESC_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN * 2)
 #define USB_CDC_INTERFACE_NUM 2
 
-static volatile bool line_status[USB_CDC_INTERFACE_NUM];
+static bool line_status[USB_CDC_INTERFACE_NUM];
+static uint32_t line_generation[USB_CDC_INTERFACE_NUM];
 static usb_cdc_rx_cb_t rx_callback[USB_CDC_INTERFACE_NUM];
 static usb_cdc_line_cb_t line_callback;
 
@@ -146,7 +147,8 @@ static void tinyusb_cdc_line_state_cb(int itf, cdcacm_event_t *event) {
         ESP_LOGI(TAG, "Serial terminal disconnected on CDC interface %d", itf);
     }
 
-    line_status[itf] = open;
+    __atomic_store_n(&line_status[itf], open, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&line_generation[itf], 1, __ATOMIC_RELEASE);
 
     if (line_callback) {
         line_callback(itf, open);
@@ -177,6 +179,13 @@ static void tinyusb_cdc_rx_cb(int itf, cdcacm_event_t *event) {
     }
 }
 
+/* Invalidate work already running on the bus worker even while the
+ * console task is blocked. Leave the byte in the console's own FIFO. */
+static void console_break(int itf, cdcacm_event_t *event) {
+    (void)event;
+    __atomic_add_fetch(&line_generation[itf], 1, __ATOMIC_RELEASE);
+}
+
 void usb_cdc_set_line_callback(usb_cdc_line_cb_t callback) {
     line_callback = callback;
 }
@@ -198,7 +207,12 @@ void usb_cdc_tx_flush(int itf) {
 
 bool usb_cdc_get_line_status(int itf) {
     assert(itf < USB_CDC_INTERFACE_NUM);
-    return line_status[itf];
+    return __atomic_load_n(&line_status[itf], __ATOMIC_ACQUIRE);
+}
+
+uint32_t usb_cdc_line_generation(int itf) {
+    assert(itf < USB_CDC_INTERFACE_NUM);
+    return __atomic_load_n(&line_generation[itf], __ATOMIC_ACQUIRE);
 }
 
 void usb_cdc_setup(void) {
@@ -241,12 +255,18 @@ void usb_cdc_setup(void) {
      */
     acm_cfg.cdc_port = TINYUSB_CDC_ACM_1;
     acm_cfg.callback_rx = NULL;
+    acm_cfg.callback_rx_wanted_char = console_break;
     ESP_ERROR_CHECK(tusb_cdc_acm_init(&acm_cfg));
+    tud_cdc_n_set_wanted_char(USB_CDC_INTERFACE_SHELL, 3);
 
     ESP_LOGI(TAG, "USB initialization finished.");
 }
 
 void usb_cdc_teardown(void) {
+    for (int itf = 0; itf < USB_CDC_INTERFACE_NUM; ++itf) {
+        __atomic_store_n(&line_status[itf], false, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&line_generation[itf], 1, __ATOMIC_RELEASE);
+    }
     ESP_LOGI(TAG, "USB teardown...");
     tinyusb_driver_uninstall();
 

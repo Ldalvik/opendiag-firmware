@@ -546,6 +546,7 @@ for the list of commands.
 | `pinoff` | Release every pin the shell holds |
 | `hsvsense` | Show the measured high-side output voltage |
 | `kline …`, `j1850 …`, `vpw …`, `can …` | Per-bus test tools. Run one with no arguments, or see `help`, for its options. |
+| `micu discover classic [YEAR MODEL] [skip-13] [skip-14] [skip-72]`, `micu discover counted [43\|44\|45]` | Wake the Honda body gateway and read its controller inventory. |
 | `can load <percent> <seconds> [id]` | Put bench traffic on the CAN bus at a set load, for testing another adapter's receive path. Sends 8-byte frames on one id (hex, default `123`; above `7FF` is sent as 29-bit) carrying a 32-bit counter and its inverse, paced by each frame's real length on the wire so the load is the share of time the bus is busy. Opens CAN at 500 kbit/s unless the shell already holds it. Prints progress each second and a summary at the end. Any key stops it early. Needs a second node on the bus to acknowledge the frames, and refuses `canport aux` |
 | `comm`, `heap`, `tasks` | Internal diagnostics |
 | `hscal`, `vbattcal`, `calset` | Factory voltage calibration. **Don't run these unless you're recalibrating the unit**, because they overwrite its stored calibration. |
@@ -553,6 +554,71 @@ for the list of commands.
 The adapter allows only one high-side pin and one low-side pin at a time, as SAE J2534
 specifies. It refuses a request that would break this rule, or one that would take over a pin
 someone else holds. Pin 15 is also refused while a K-Line session is using it as the L-Line.
+
+### Honda body controller discovery
+
+On a K-Line board, use the DEBUG port with DTR and RTS asserted. If reusing an
+older sdkconfig, set `CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192` or higher before
+building, as the scan runs on the main task. Each scan requires a free K-Line
+and L-Line (pin 15). It sends diagnostic wake and read requests at 10,400 baud.
+Choose the procedure for the vehicle project. The command does not infer it from a VIN.
+Press Ctrl+C to cancel. The UART worker checks for cancellation during wake
+and before writing each byte. An interrupted scan publishes no inventory.
+
+- `micu discover classic` checks gateways `13`, `18`, `17`, then `10` in hex.
+  Each gets a fresh fast wake at `46` and a local `00` probe after a successful
+  wake. A completed miss on the open `10` channel retains it for a five-baud wake.
+  The scan reads pages `01`–`07` before gateway and child identification.
+  Page `01` is separate from the 36 slots in the roster.
+  A short positive ID keeps its observed prefix and zero-fills the tail.
+  A completed ID failure uses the vehicle configuration when supplied.
+  If the gateway uses this fallback, its children inherit it without further
+  ID reads. Without a profile, the output marks those IDs unavailable.
+- For example, `micu discover classic 2004 ACCORD` supplies the fallback year
+  and HDS model key. The supported years are 2003–2010. Model keys are
+  `ACCORD`, `ACCORD_DIESEL`, `ACCORD_HYBRID`, `ACCORD_V6`, `ACURA_3.2TL`,
+  `ACURA_3.5RL`, `ACURA_TL`, `ACURA_TSX`, `INSPIRE`, `LAGREAT`, `LEGEND`,
+  `ODYSSEY` and `ODYSSEY_V6`. Use the optional `skip-13`, `skip-14` and
+  `skip-72` flags only for roles excluded by the vehicle configuration.
+  They skip child identification and preserve the raw roster.
+- `micu discover counted` follows i-HDS. Gateways `10` and `18` share a single
+  fast wake. A completed negative start or primary gateway identification
+  can lead to a fresh five-baud channel and a separate start request.
+  Gateway identification precedes the count and up to 31 roster entries.
+  Supply the project’s link count (`43`, `44` or `45`) when known. Without
+  it, discovery stops if the set of child reads would depend on the project.
+  The first ID read supplies the primary identity. Where applicable, the
+  separate variant read selects the electronic variant (EV). A different
+  VID is normal. A blank primary is marked unusable and discovery continues.
+
+Results appear after a clean channel close. They include the gateway, wake
+method, raw roster, incomplete roster warnings and conflicting primary IDs.
+
+- Classic uses the U.S. HDS 3.104.026 lookup key. The final `05` is the U.S.
+  suffix added to the six ID bytes. A matching controller address and key
+  show the candidate template alias and row. For example, address `13` with
+  key `30 38 30 54 41 30 05` gives `MICU-001` at row 12785. A candidate
+  records a table match only. The command does not run the HDS database.
+- Counted uses the U.S. P2FULL 1.006.023PE definitions. A match shows
+  `variant_selected` and the EV short name. A completed negative or an
+  unmatched VID shows `no_variant`. A separate service failure shows
+  `VID service failed`. Each leaves the primary ID visible. Controllers
+  with no variant read show only the primary ID.
+
+Classic reads can retry after the worker confirms
+an entire quiet window. A matching classic `61` response with a missing or wrong
+local echo is a completed miss. Unrelated traffic, UART faults, lost ownership
+and uncertain writes stop discovery.
+
+The adapter sets and reads back the wake timing parameters before the first
+pulse. The classic provider interface accepts completed mode-2 fast and
+five-baud calls, including their API return codes and output buffers. It
+supports one classic open reset and up to six classic wake attempts. Counted
+slow start allows up to three writes on completed writer failures.
+The direct K-Line driver cannot observe HDS software return codes. A raw
+timeout, lost ownership or failed physical handshake cannot authorize a
+provider retry. Tests use simulated replies. Physical timing and vehicle
+coverage remain unverified.
 
 ---
 
