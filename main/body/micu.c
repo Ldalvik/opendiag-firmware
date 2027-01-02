@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "micu_internal.h"
 
-static micu_status_t open_channel(micu_session_t *s) {
+micu_status_t micu_open_channel(micu_session_t *s) {
     const micu_io_t *io = s->io;
     micu_open_t opened = io->open(io->ctx, s->result.family);
     if (s->result.family == MICU_CLASSIC) {
@@ -19,7 +19,7 @@ static micu_status_t open_channel(micu_session_t *s) {
     return s->opened ? MICU_OK : MICU_OPEN_FAILED;
 }
 
-static micu_status_t close_channel(micu_session_t *s) {
+micu_status_t micu_close_channel(micu_session_t *s) {
     if (!s->opened)
         return MICU_OK;
     s->opened = false;
@@ -31,7 +31,7 @@ static micu_status_t close_channel(micu_session_t *s) {
 static micu_status_t classic(micu_session_t *s) {
     static const uint8_t order[] = {0x13, 0x18, 0x17, 0x10};
     for (size_t i = 0; i < sizeof order; ++i) {
-        micu_status_t status = open_channel(s);
+        micu_status_t status = micu_open_channel(s);
         if (status == MICU_NO_GATEWAY)
             continue;
         if (status != MICU_OK)
@@ -47,7 +47,7 @@ static micu_status_t classic(micu_session_t *s) {
             return status;
         if (order[i] == 0x10)
             return micu_wake(s, false);
-        status = close_channel(s);
+        status = micu_close_channel(s);
         if (status != MICU_OK)
             return status;
     }
@@ -57,9 +57,9 @@ static micu_status_t classic(micu_session_t *s) {
 /* P2FULL SystemDetectionKWP. Only a completed start or primary ID
  * rejection permits this transition. A variant miss never enters it. */
 static micu_status_t recover_counted(micu_session_t *s) {
-    micu_status_t status = close_channel(s);
+    micu_status_t status = micu_close_channel(s);
     if (status == MICU_OK)
-        status = open_channel(s);
+        status = micu_open_channel(s);
     if (status == MICU_OK)
         status = micu_wake(s, false);
     if (status == MICU_OK)
@@ -68,7 +68,7 @@ static micu_status_t recover_counted(micu_session_t *s) {
 }
 
 static micu_status_t counted(micu_session_t *s) {
-    micu_status_t status = open_channel(s);
+    micu_status_t status = micu_open_channel(s);
     if (status != MICU_OK)
         return status;
     status = micu_wake(s, true);
@@ -91,12 +91,10 @@ static micu_status_t counted(micu_session_t *s) {
     return status == MICU_REJECTED ? recover_counted(s) : status;
 }
 
-static micu_status_t discover(micu_family_t family, uint8_t link_count,
-                              const micu_classic_profile_t *profile,
-                              const micu_io_t *io, micu_result_t *out) {
-    if (!out)
-        return MICU_INVALID;
-    *out = (micu_result_t){0};
+micu_status_t micu_scan(micu_session_t *s) {
+    const micu_io_t *io = s->io;
+    micu_family_t family = s->result.family;
+    uint8_t link_count = s->link_count;
     if (!io || !io->open || !io->close || !io->send || !io->receive ||
         (!io->five_baud && !(family == MICU_CLASSIC && io->classic_ioctl)) ||
         (family != MICU_CLASSIC && family != MICU_COUNTED) ||
@@ -104,19 +102,27 @@ static micu_status_t discover(micu_family_t family, uint8_t link_count,
          (family != MICU_COUNTED || link_count < 43 || link_count > 45)))
         return MICU_INVALID;
 
+    if (s->classic && !micu_prepare_classic(s))
+        return MICU_INVALID;
+    s->result.driver_removed = s->classic && s->classic->driver_removed;
+    micu_status_t status = family == MICU_CLASSIC ? classic(s) : counted(s);
+    if (status == MICU_OK)
+        status = micu_roster(s);
+    micu_status_t close = micu_close_channel(s);
+    return close == MICU_OK ? status : close;
+}
+
+static micu_status_t discover(micu_family_t family, uint8_t link_count,
+                              const micu_classic_profile_t *profile,
+                              const micu_io_t *io, micu_result_t *out) {
+    if (!out)
+        return MICU_INVALID;
+    *out = (micu_result_t){0};
     micu_session_t session = {.io = io,
                               .classic = profile,
                               .link_count = link_count,
                               .result.family = family};
-    if (profile && !micu_prepare_classic(&session))
-        return MICU_INVALID;
-    micu_status_t status =
-        family == MICU_CLASSIC ? classic(&session) : counted(&session);
-    if (status == MICU_OK)
-        status = micu_roster(&session);
-    micu_status_t close = close_channel(&session);
-    if (close != MICU_OK)
-        return close;
+    micu_status_t status = micu_scan(&session);
     if (status == MICU_OK)
         *out = session.result;
     return status;

@@ -112,6 +112,7 @@ set(ELM327_FW
 
 set(SUITES
     test_micu
+    test_micu_lighting
     test_micu_vif
     test_isotp
     test_bus_params
@@ -160,7 +161,9 @@ set(test_bus_params_FW    ${FW_DIR}/bus/bus.c)
 set(test_micu_FW ${FW_DIR}/body/micu.c ${FW_DIR}/body/micu_catalog.c
     ${FW_DIR}/body/micu_codec.c
     ${FW_DIR}/body/micu_roster.c ${FW_DIR}/bus/kline/kline_codec.c)
-set(test_micu_vif_FW ${test_micu_FW} ${FW_DIR}/shell/micu_command.c)
+set(test_micu_lighting_FW ${test_micu_FW} ${FW_DIR}/body/micu_lighting.c
+    ${FW_DIR}/body/micu_lighting_session.c)
+set(test_micu_vif_FW ${test_micu_lighting_FW} ${FW_DIR}/shell/micu_command.c)
 set(test_elm327_can_FW     ${ELM327_FW})
 set(test_elm327_bytebus_FW ${ELM327_FW})
 set(test_elm327_search_FW  ${ELM327_FW})

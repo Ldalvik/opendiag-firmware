@@ -9,8 +9,9 @@
 
 /* Host stdin may block. The shell's console is nonblocking on target. */
 static int input;
+static int next_input(void);
 #undef getchar
-#define getchar() input
+#define getchar() next_input()
 #include "micu_vif.c"
 #undef getchar
 
@@ -28,9 +29,23 @@ static struct {
     bus_tx_result_t tx;
     bus_msg_t rx;
     uint32_t seq, baud;
+    const char *text;
+    bool lighting, disconnect_in_dialog, quiet_start, stop_on_settle;
+    unsigned starts, stops, maintenance;
+    int64_t stop_at;
 } peer;
 static channel_t channel;
 static uint32_t generation;
+
+static int next_input(void) {
+    if (peer.stop_at && esp_timer_get_time() >= peer.stop_at) {
+        peer.stop_at = 0;
+        if (peer.disconnect_in_dialog)
+            ++generation;
+        peer.text = "off\n";
+    }
+    return peer.text && *peer.text ? *peer.text++ : input;
+}
 
 bool usb_cdc_get_line_status(int itf) { return itf == USB_CDC_INTERFACE_SHELL; }
 uint32_t usb_cdc_line_generation(int itf) { return generation; }
@@ -113,6 +128,8 @@ static void reply(uint8_t address, uint8_t local_id) {
     p[3] = address == 0x46 ? 0xc1 : 0x61;
     p[4] = address == 0x46 ? 0xda : local_id;
     p[5] = address == 0x46 ? 0x8f : local_id == 0x14 ? address : 0;
+    if (peer.lighting && local_id == 0x14)
+        memcpy(p + 5, address == 0x13 ? "080TA0" : "140T5A", 6);
     for (size_t i = 0; i + 1 < n; ++i)
         p[n - 1] += p[i];
     fake_clock_advance_ms(3);
@@ -127,6 +144,8 @@ int vif_bus_ioctl(vif_owner_t owner, vif_bus_t bus, bus_ioctl_t op,
     if (op == BUS_IOCTL_KLINE_SETTLE) {
         TEST_ASSERT_EQUAL_INT(peer.seq, *(const uint32_t *)in);
         ++peer.settled;
+        if (peer.stop_on_settle)
+            peer.text = "off\n";
         return peer.bad_settle ? BUS_ERR_RX_PENDING : 0;
     }
     if (op == BUS_IOCTL_GET_LINK) {
@@ -173,7 +192,44 @@ int vif_bus_submit(vif_owner_t owner, vif_bus_t bus, const bus_msg_t *msg,
     if (!peer.replay)
         TEST_ASSERT_EQUAL_MEM(local, msg->data, sizeof local);
     peer.tx.ended_us = (uint32_t)esp_timer_get_time();
-    if (peer.replay) {
+    if (peer.lighting && msg->data[4] != 0x21) {
+        const uint8_t *p = msg->data;
+        TEST_ASSERT_EQUAL_INT(2, peer.opens);
+        TEST_ASSERT_EQUAL_INT(1, peer.closes);
+        TEST_ASSERT_EQUAL_INT(peer.p3 ? 0x13 : 0x10, p[1]);
+        TEST_ASSERT(kline_frame_ok(p, msg->len));
+        peer.tx.started = peer.tx.ended = peer.tx.complete = true;
+        if (p[4] == 0x3e) {
+            TEST_ASSERT_EQUAL_INT(7, msg->len);
+            TEST_ASSERT_EQUAL_INT(2, p[5]);
+            TEST_ASSERT_EQUAL_INT(1, peer.starts);
+            TEST_ASSERT_EQUAL_INT(0, peer.stops);
+            ++peer.maintenance;
+            return 0;
+        }
+        bool stop = p[4] == 0x20;
+        if (stop) {
+            TEST_ASSERT_EQUAL_INT(6, msg->len);
+            ++peer.stops;
+        } else {
+            TEST_ASSERT_EQUAL_INT(13, msg->len);
+            TEST_ASSERT_EQUAL_INT(0x30, p[4]);
+            TEST_ASSERT_EQUAL_INT(0x1d, p[5]);
+            ++peer.starts;
+            if (peer.quiet_start)
+                return 0;
+            peer.stop_at = peer.tx.ended_us + 4600000;
+        }
+        size_t n = stop ? 5 : 6;
+        uint8_t b[] = {stop ? 0x81 : 0x82, 0xf0, p[1],
+                       stop ? 0x60 : 0x70, 0x1d, 0};
+        b[n - 1] = kline_checksum(b, n - 1);
+        memcpy(peer.reply, b, n);
+        fake_clock_advance_ms(3);
+        peer.rx = (bus_msg_t){.len = n,
+                              .sequence = peer.seq + 1,
+                              .timestamp_us = (uint32_t)esp_timer_get_time()};
+    } else if (peer.replay) {
         TEST_ASSERT_EQUAL_INT(8, msg->len);
         TEST_ASSERT_EQUAL_INT(0x21, msg->data[4]);
         peer.tx.started = peer.tx.ended = peer.tx.complete = true;
@@ -412,5 +468,84 @@ TEST(cancel_fault_and_dirty_final_settle_never_publish_after_clean_release) {
         TEST_ASSERT_EQUAL_INT(1, peer.opens);
         TEST_ASSERT_EQUAL_INT(1, peer.closes);
         TEST_ASSERT_FALSE(peer.held);
+    }
+}
+
+TEST(lighting_list_has_no_access_prompt_or_function_channel) {
+    char *args[] = {"micu", "lighting", "counted", "list", "45"};
+    reset();
+    peer.replay = true;
+    micu_command(5, args);
+    TEST_ASSERT_EQUAL_INT(1, peer.opens);
+    TEST_ASSERT_EQUAL_INT(1, peer.closes);
+    args[3] = "unknown";
+    micu_command(5, args);
+    args[3] = "high";
+    args[4] = "42";
+    micu_command(5, args);
+    TEST_ASSERT_EQUAL_INT(1, peer.opens);
+}
+
+TEST(lighting_rejects_stale_incomplete_or_expired_confirmation_before_open) {
+    const char *lines[] = {"00000000 2 1\n", "00000001 2\n",
+                           "00000001 2 2\n", "00000001 2 1 extra\n",
+                           "\003",           ""};
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; ++i) {
+        reset();
+        peer.text = lines[i];
+        micu_lighting_request_t q = {.family = MICU_COUNTED,
+                                     .light = MICU_HIGH};
+        micu_lighting_result_t out;
+        TEST_ASSERT_EQUAL_INT(MICU_CANCELLED, micu_vif_lighting(q, &out));
+        TEST_ASSERT_EQUAL_INT(0, peer.opens);
+    }
+}
+
+TEST(shell_lighting_uses_idle_maintenance_without_renewing_the_lamp) {
+    for (int i = 0; i < 3; ++i) {
+        reset();
+        peer.text = "00000001 2 1\r\n";
+        peer.lighting = peer.replay = true;
+        peer.disconnect_in_dialog = i == 2;
+        char *args[] = {"micu", "lighting", i ? "counted" : "classic", "high"};
+        micu_command(4, args);
+        TEST_ASSERT_EQUAL_INT(2, peer.opens);
+        TEST_ASSERT_EQUAL_INT(2, peer.closes);
+        TEST_ASSERT_EQUAL_INT(1, peer.starts);
+        TEST_ASSERT_EQUAL_INT(i ? 2 : 1, peer.maintenance);
+        TEST_ASSERT_EQUAL_INT(i != 2, peer.stops);
+        TEST_ASSERT_FALSE(peer.held);
+    }
+}
+
+TEST(whole_quiet_start_window_only_permits_one_guarded_cleanup) {
+    reset();
+    peer.text = "00000001 2 1\n";
+    peer.lighting = peer.replay = peer.quiet_start = true;
+    micu_lighting_request_t q = {.family = MICU_CLASSIC, .light = MICU_HIGH};
+    micu_lighting_result_t out;
+    TEST_ASSERT_EQUAL_INT(MICU_IO_ERROR, micu_vif_lighting(q, &out));
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_UNCERTAIN, out.start_state);
+    TEST_ASSERT_EQUAL_INT(MICU_LIGHT_ACK, out.release_state);
+    TEST_ASSERT_EQUAL_INT(MICU_SENT, out.release_tx);
+    TEST_ASSERT_EQUAL_INT(1, peer.starts);
+    TEST_ASSERT_EQUAL_INT(1, peer.stops);
+    TEST_ASSERT_EQUAL_INT(0, peer.maintenance);
+    TEST_ASSERT_FALSE(peer.held);
+}
+
+TEST(queued_stop_beats_a_due_keepalive) {
+    for (int during = 0; during < 2; ++during) {
+        reset();
+        TEST_ASSERT_EQUAL_INT(MICU_OPENED,
+                              open_channel(&channel, MICU_COUNTED));
+        fake_clock_advance_ms(2001);
+        peer.text = during ? NULL : "OFF\n";
+        peer.stop_on_settle = during;
+        micu_lighting_route_t route = {.name = "high", .target = 0x10};
+        TEST_ASSERT_EQUAL_INT(MICU_OK, testing(&channel, &route, 2000));
+        TEST_ASSERT_EQUAL_INT(0, peer.maintenance);
+        TEST_ASSERT_EQUAL_INT(during, peer.settled);
+        TEST_ASSERT_EQUAL_INT(MICU_OK, close_channel(&channel));
     }
 }

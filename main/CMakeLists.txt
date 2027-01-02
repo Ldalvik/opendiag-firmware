@@ -4,6 +4,8 @@ idf_component_register(SRCS main.c
                             body/micu.c
                             body/micu_catalog.c
                             body/micu_codec.c
+                            body/micu_lighting.c
+                            body/micu_lighting_session.c
                             body/micu_roster.c
                             body/micu_vif.c
                             shell/micu_command.c

@@ -26,7 +26,16 @@ typedef struct {
     bool service_failed;
 } micu_session_t;
 
+/* Start with a zeroed session plus IO, family and optional profile. The
+ * inventory belongs to the caller and is valid only after a clean close. */
+micu_status_t micu_scan(micu_session_t *s);
+micu_status_t micu_open_channel(micu_session_t *s);
+micu_status_t micu_close_channel(micu_session_t *s);
+micu_status_t micu_counted_entry(micu_session_t *s);
 micu_status_t micu_wake(micu_session_t *s, bool fast);
+const uint8_t *micu_payload(const micu_frame_t *frame, uint8_t address,
+                            size_t *size);
+bool micu_classic_terminal(uint8_t nrc);
 /* The optional destination holds one page. A rejected read leaves both
  * outputs untouched, preserving the caller's zero-filled slots. */
 micu_status_t micu_read(micu_session_t *s, uint8_t address, uint8_t local,

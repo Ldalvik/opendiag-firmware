@@ -547,6 +547,7 @@ for the list of commands.
 | `hsvsense` | Show the measured high-side output voltage |
 | `kline …`, `j1850 …`, `vpw …`, `can …` | Per-bus test tools. Run one with no arguments, or see `help`, for its options. |
 | `micu discover classic [YEAR MODEL] [skip-13] [skip-14] [skip-72]`, `micu discover counted [43\|44\|45]` | Wake the Honda body gateway and read its controller inventory. |
+| `micu lighting classic <list\|LIGHT> [YEAR MODEL] [skip-13] [skip-14] [skip-72]`, `micu lighting counted <list\|LIGHT> [43\|44\|45]` | List U.S. lighting routes or run one confirmed exterior lighting test. |
 | `can load <percent> <seconds> [id]` | Put bench traffic on the CAN bus at a set load, for testing another adapter's receive path. Sends 8-byte frames on one id (hex, default `123`; above `7FF` is sent as 29-bit) carrying a 32-bit counter and its inverse, paced by each frame's real length on the wire so the load is the share of time the bus is busy. Opens CAN at 500 kbit/s unless the shell already holds it. Prints progress each second and a summary at the end. Any key stops it early. Needs a second node on the bus to acknowledge the frames, and refuses `canport aux` |
 | `comm`, `heap`, `tasks` | Internal diagnostics |
 | `hscal`, `vbattcal`, `calset` | Factory voltage calibration. **Don't run these unless you're recalibrating the unit**, because they overwrite its stored calibration. |
@@ -619,6 +620,53 @@ The direct K-Line driver cannot observe HDS software return codes. A raw
 timeout, lost ownership or failed physical handshake cannot authorize a
 provider retry. Tests use simulated replies. Physical timing and vehicle
 coverage remain unverified.
+
+### Honda body lighting
+
+Use the same DEBUG connection and vehicle project options as discovery.
+The seven U.S. lighting choices are `headlight` (classic Headlight Command
+or counted low beam), `high`, `parking`, `left`, `right`, `hazard` and `drl`.
+The DRL choice is the daytime running light signal. The controller generates
+the blink pattern for the turn and hazard tests.
+
+Use `micu lighting classic list` or `micu lighting counted list` to run
+discovery and print candidate menu items, targets, local IDs and access
+requirements. This sends no lamp command. A listed route does not establish
+fitment or permission to run the test.
+
+Replacing `list` with a light name can operate real lamps. Use only on a
+stationary, confirmed U.S. vehicle with applicable Body Electrical KWP
+access. Keep people clear of the beam. Within 30 seconds, enter the displayed
+token, your verified single-digit level and the classic validation state
+(`0` or `1`), separated by single spaces. The response is hidden.
+
+```text
+<displayed-token> <level> <validated>
+```
+
+The token ties the reply to this prompt. It cannot authenticate the operator
+or grant access. Counted requires level 1–3, or 2–3 for DRL. Classic DRL
+requires positive validation.
+
+Each test runs fresh discovery. Classic checks the selected U.S. template
+and repeats the selected wake on a new channel. Counted uses registered
+controllers, reads the entry variant again, then performs fast entry even
+after slow discovery. A selected relay gets its own variant read. A missing
+binding stops the test. A rejected lamp command never selects another lamp.
+
+After a positive start, press Enter or type `off` and press Enter in the
+same console to return control. Ctrl+C during this wait also requests
+release. Keep the console connected through the final report. Eligible
+sessions send only TesterPresent during the wait, every 2.5 seconds for
+classic gateway actions or 2 seconds for counted fast sessions. A controller
+can end its own test earlier.
+
+Read `start`, `release`, `channel` and `release_tx` independently. A confirmed
+start transmission followed by a fully quiet, checked window allows one
+cleanup attempt. The start remains uncertain. Lost ownership, a disconnected
+console or a damaged reply can prevent release. Acknowledgement confirms a
+diagnostic reply and cannot establish the physical lamp state. Lighting has
+been tested with simulated controllers only.
 
 ---
 

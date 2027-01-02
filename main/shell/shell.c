@@ -1803,7 +1803,8 @@ const shell_command_t commands[] = {
      "Write calibration constants. Usage: calset <field> <value>|all <value> "
      "..."},
 #if OPENDIAG_HAS_KLINE
-    {"micu", micu_command, "Discover body controllers. " MICU_USAGE},
+    {"micu", micu_command,
+     "Discover body controllers and test lighting. " MICU_USAGE},
     {"kline", kline_command,
      "K-Line. Usage: kline <hex>|stop|stats|clear|link|close|cfg [<name> "
      "<value>]"

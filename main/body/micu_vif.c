@@ -2,7 +2,10 @@
 #include "micu_vif.h"
 #include <stdio.h>
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
+#include "kline_codec.h"
 #include "micu_internal.h"
 #include "usb_cdc.h"
 #include "vif.h"
@@ -11,8 +14,9 @@
 #define BUS VIF_BUS_KLINE
 
 typedef struct {
-    bool claimed, counted, cancelled, reading;
-    uint32_t sequence, tx_end_us, last_poll_us;
+    bool claimed, counted, cancelled, reading, testing, starting,
+        keepalive_failed;
+    uint32_t sequence, tx_end_us, last_poll_us, rx_us;
     uint32_t console;
     bus_stats_t baseline;
 } channel_t;
@@ -27,6 +31,8 @@ static bool console_current(uint32_t generation) {
 static bool active(channel_t *c) {
     if (c->cancelled)
         return false;
+    if (c->testing)
+        return console_current(c->console);
     /* The nonblocking console latches EOF on an idle read. */
     int ch = getchar();
     if (ch == EOF)
@@ -190,6 +196,7 @@ static micu_tx_t fast_wake(channel_t *c, const uint8_t *bytes, size_t len) {
 static micu_tx_t send_frame(void *ctx, bool fast, const uint8_t *bytes,
                             size_t len) {
     channel_t *c = ctx;
+    c->starting = false;
     c->reading = false;
     c->last_poll_us = 0;
     if (fast)
@@ -198,13 +205,18 @@ static micu_tx_t send_frame(void *ctx, bool fast, const uint8_t *bytes,
     bus_msg_tx(&msg, bytes, len, 0);
     uint32_t flags = BUS_TX_CHECK_RX | BUS_TX_NO_CHECKSUM;
     if (!idle(c) || vif_bus_submit(OWNER, BUS, &msg, flags, c->sequence))
-        return MICU_TX_ERROR;
+        return MICU_NOT_SENT;
     bus_tx_result_t tx;
     if (vif_bus_tx_wait(OWNER, BUS) || !vif_bus_tx_poll(OWNER, BUS, &tx) ||
-        !tx.complete || !tx.started || !tx.ended || tx.status)
+        !tx.complete)
+        return MICU_TX_ERROR;
+    if (!tx.started)
+        return MICU_NOT_SENT;
+    if (!tx.ended || tx.status)
         return MICU_TX_ERROR;
     c->tx_end_us = tx.ended_us;
     size_t header = (bytes[0] & 63) ? 3 : 4;
+    c->starting = len == header + 9 && bytes[header] == 0x30;
     c->reading = len == header + 4 && bytes[header] == 0x21;
     return MICU_SENT;
 }
@@ -238,6 +250,8 @@ static micu_rx_t receive_frame(void *ctx, uint32_t deadline_us,
             if (!expired)
                 continue;
             frame->elapsed_us = elapsed;
+            if (c->starting && settled(c))
+                return MICU_RX_ACTION_TIMEOUT;
             return settled_empty(c, deadline_us) ? MICU_RX_SETTLED_EMPTY
                                                  : MICU_RX_ERROR;
         }
@@ -249,6 +263,7 @@ static micu_rx_t receive_frame(void *ctx, uint32_t deadline_us,
             return MICU_RX_ERROR;
         c->baseline.rx_bytes += msg.len;
         c->sequence = msg.sequence;
+        c->rx_us = msg.timestamp_us;
         frame->len = msg.len;
         frame->elapsed_us = age;
         return MICU_RX_FRAME;
@@ -256,24 +271,32 @@ static micu_rx_t receive_frame(void *ctx, uint32_t deadline_us,
     return MICU_RX_ERROR;
 }
 
+static micu_io_t operations(channel_t *channel) {
+    channel->console = usb_cdc_line_generation(USB_CDC_INTERFACE_SHELL);
+    return (micu_io_t){.ctx = channel,
+                       .open = open_channel,
+                       .close = close_channel,
+                       .send = send_frame,
+                       .receive = receive_frame,
+                       .five_baud = five_baud};
+}
+
+static micu_status_t finish(channel_t *channel, micu_status_t result) {
+    /* Even a failed open or close can leave a retained VIF claim. */
+    if (!release(channel) || result == MICU_CLOSE_FAILED)
+        return MICU_CLOSE_FAILED;
+    return channel->cancelled ? MICU_CANCELLED : result;
+}
+
 static micu_status_t scan(micu_family_t family, uint8_t link_count,
                           const micu_classic_profile_t *profile,
                           micu_result_t *out) {
-    channel_t channel = {.console =
-                             usb_cdc_line_generation(USB_CDC_INTERFACE_SHELL)};
-    const micu_io_t io = {.ctx = &channel,
-                          .open = open_channel,
-                          .close = close_channel,
-                          .send = send_frame,
-                          .receive = receive_frame,
-                          .five_baud = five_baud};
+    channel_t channel = {0};
+    const micu_io_t io = operations(&channel);
     micu_status_t result = profile
                                ? micu_discover_classic(profile, &io, out)
                                : micu_discover(family, link_count, &io, out);
-    /* Even a failed open or close can leave a retained VIF claim. */
-    if (!release(&channel) || result == MICU_CLOSE_FAILED)
-        return MICU_CLOSE_FAILED;
-    return channel.cancelled ? MICU_CANCELLED : result;
+    return finish(&channel, result);
 }
 
 micu_status_t micu_vif_discover(micu_family_t family, uint8_t link_count,
@@ -284,4 +307,123 @@ micu_status_t micu_vif_discover(micu_family_t family, uint8_t link_count,
 micu_status_t micu_vif_discover_classic(const micu_classic_profile_t *profile,
                                         micu_result_t *out) {
     return scan(MICU_CLASSIC, 0, profile, out);
+}
+
+/* Keep console input in one place while the dialog owns it. The queued
+ * stop line wins over maintenance, including at the idle boundary. */
+static micu_status_t testing(void *ctx, const micu_lighting_route_t *route,
+                             uint32_t idle_ms) {
+    channel_t *c = ctx;
+    char line[4];
+    bool ready = false;
+    size_t used = 0;
+    uint8_t frame[] = {0x80, route->target, 0xf0, 2, 0x3e, 2, 0};
+    frame[6] = kline_checksum(frame, 6);
+    uint32_t last = c->counted ? c->rx_us : c->tx_end_us;
+    c->testing = true;
+    printf(
+        "micu %s waiting for off. Press Enter or type off and press Enter.\n",
+        route->name);
+    fflush(stdout);
+    micu_status_t status = MICU_CANCELLED;
+    while (console_current(c->console) && vif_bus_is_open(OWNER, BUS)) {
+        int ch = getchar();
+        if (ch == EOF) {
+            clearerr(stdin);
+            if (!idle(c)) {
+                status = MICU_IO_ERROR;
+                break;
+            }
+            if (idle_ms &&
+                (uint32_t)esp_timer_get_time() - last >= idle_ms * 1000u) {
+                /* A stop can arrive while the worker settles. Poll input
+                 * once more before committing the maintenance write. */
+                if (!ready && settled(c)) {
+                    ready = true;
+                    continue;
+                }
+                if (!ready ||
+                    send_frame(c, false, frame, sizeof frame) != MICU_SENT) {
+                    c->keepalive_failed = true;
+                    status = MICU_IO_ERROR;
+                    break;
+                }
+                last = c->tx_end_us;
+                ready = false;
+            }
+            vTaskDelay(1);
+        } else if (ch == 3 || ch == '\r' || ch == '\n') {
+            if (used < sizeof line)
+                line[used] = 0;
+            if (ch == 3 || !used ||
+                (used == 3 && (!strcmp(line, "off") || !strcmp(line, "OFF")))) {
+                status = MICU_OK;
+                break;
+            }
+            used = 0;
+        } else if (ch == '\b' || ch == 127) {
+            if (used && used < sizeof line)
+                --used;
+        } else if (used < sizeof line) {
+            line[used++] = ch;
+        }
+    }
+    c->testing = false;
+    return status;
+}
+
+/* The token correlates a trusted operator's response with this invocation.
+ * It is not a credential. Do not echo or persist the access line. */
+static bool confirm(channel_t *c, micu_lighting_request_t *q) {
+    char token[9], line[12];
+    size_t used = 0;
+    snprintf(token, sizeof token, "%08lx",
+             (unsigned long)(uint32_t)esp_timer_get_time());
+    printf("Confirm USA body KWP access (hidden): %s LEVEL VALIDATED\n", token);
+    fflush(stdout);
+    int64_t end = esp_timer_get_time() + 30000000;
+    while (console_current(c->console) && esp_timer_get_time() < end) {
+        int ch = getchar();
+        if (ch == EOF) {
+            clearerr(stdin);
+            vTaskDelay(1);
+        } else if (ch == '\r' || ch == '\n') {
+            if (!used)
+                continue;
+            if (used != sizeof line || memcmp(line, token, 8) ||
+                line[8] != ' ' || line[9] < '0' || line[9] > '9' ||
+                line[10] != ' ' || (line[11] != '0' && line[11] != '1'))
+                return false;
+            q->level = line[9] - '0';
+            q->validated = line[11] == '1';
+            return true;
+        } else if (ch == 3) {
+            return false;
+        } else if (used >= sizeof line || ch < 32 || ch > 126) {
+            /* Discard the entire invalid line. A suffix is never a new
+             * shell command. */
+            used = sizeof line + 1;
+        } else {
+            line[used++] = ch;
+        }
+    }
+    return false;
+}
+
+micu_status_t micu_vif_lighting(micu_lighting_request_t request,
+                                micu_lighting_result_t *out) {
+    if (!out)
+        return MICU_INVALID;
+    channel_t channel = {0};
+    const micu_io_t io = operations(&channel);
+    if (!confirm(&channel, &request)) {
+        *out = (micu_lighting_result_t){.outcome = "access_unconfirmed",
+                                        .release = "not_reached",
+                                        .release_tx = MICU_NOT_SENT};
+        return MICU_CANCELLED;
+    }
+    micu_status_t status = micu_lighting_run(&request, &io, testing, out);
+    out->lost = !console_current(channel.console);
+    out->keepalive_failed = channel.keepalive_failed;
+    return finish(&channel, status);
 }

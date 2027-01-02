@@ -70,6 +70,8 @@ typedef struct {
     bool slow;
     bool roster_complete;
     bool identity_conflict;
+    bool driver_removed; /* A removed classic link can still appear on page 02.
+                          */
     uint8_t tags[36];
     size_t tag_count;
     micu_identity_t identities[46]; /* Gateway first, then up to 45 children. */
@@ -93,11 +95,18 @@ typedef enum {
     MICU_OPEN_EMPTY,
     MICU_OPEN_RESET,
 } micu_open_t;
-typedef enum { MICU_TX_ERROR, MICU_SENT, MICU_PROVIDER_FAILED } micu_tx_t;
+typedef enum {
+    MICU_TX_ERROR, /* Transmission may have started. */
+    MICU_SENT,
+    MICU_PROVIDER_FAILED,
+    MICU_NOT_SENT, /* Refused before submission. */
+} micu_tx_t;
 typedef enum {
     MICU_RX_ERROR,
     MICU_RX_FRAME,
     MICU_RX_SETTLED_EMPTY,
+    MICU_RX_ACTION_TIMEOUT, /* Confirmed start TX, full quiet window and
+                             * worker settle. Only one cleanup is possible. */
     MICU_RX_SERVICE_FAILED, /* Completed counted service error or empty finish.
                              */
 } micu_rx_t;
