@@ -22,15 +22,12 @@ typedef struct {
 
 vin_status_t vin_can_init(vin_can_bus_t *bus, const vin_owner_t *owner,
                           int64_t deadline);
-bool vin_can_active(vin_can_bus_t *bus);
-vin_status_t vin_can_failure(vin_can_bus_t *bus, vin_status_t status);
 vin_status_t vin_can_open(vin_can_bus_t *bus, uint32_t bitrate, bool listen);
 vin_status_t vin_can_close(vin_can_bus_t *bus, vin_status_t status);
-/* ABSENT is an empty receive window, not permission to change protocols.
- * Checks every receive epoch. Protocol pass filters precede stamp checks
- * where required by the reader (notably classic HDS RAW304). */
-vin_status_t vin_can_receive(vin_can_bus_t *bus, bus_msg_t *msg,
-                             TickType_t wait, int *received);
+/* Drain queued frames at the deadline. Readers apply their own pass
+ * filters and timestamp windows, notably classic HDS RAW304. */
+vin_status_t vin_can_receive_until(vin_can_bus_t *bus, bus_msg_t *msg,
+                                   int64_t until, int *received);
 vin_status_t vin_can_stamp(vin_can_bus_t *bus, uint32_t timestamp_us);
 bool vin_can_diagnostic(uint32_t id);
 /* Listen/drain only. OK means observed traffic, ABSENT means quiet. */

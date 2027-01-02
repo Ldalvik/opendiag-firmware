@@ -59,25 +59,13 @@ static int64_t next_deadline(const scan_t *s) {
 }
 
 static vin_status_t receive(scan_t *s, struct can_frame *frame, int64_t until) {
-    for (unsigned drained = 0; drained < 4096;) {
-        if (!vin_can_active(&s->bus))
-            return vin_can_failure(&s->bus, VIN_IO_ERROR);
-        int64_t now = esp_timer_get_time();
-        if (now > until + 20000)
-            return VIN_IO_ERROR;
+    for (unsigned drained = 0; drained < 4096; ++drained) {
         bus_msg_t msg;
         bus_msg_init(&msg, frame->data, sizeof(frame->data));
         int n = 0;
-        bool drain = now >= until;
-        vin_status_t status = vin_can_receive(&s->bus, &msg, drain ? 0 : 1, &n);
-        if (status == VIN_ABSENT) {
-            if (drain)
-                return VIN_ABSENT;
-            continue;
-        }
+        vin_status_t status = vin_can_receive_until(&s->bus, &msg, until, &n);
         if (status != VIN_OK)
             return status;
-        ++drained;
         status = vin_can_stamp(&s->bus, msg.timestamp_us);
         if (status != VIN_OK)
             return status;

@@ -525,6 +525,7 @@ for the list of commands.
 | `ctrl <command>` | Run a [control command](#control-commands) |
 | `vin` | Show the VIN’s model and year codes. The scan tries classic Honda, Mode 09 and UDS on CAN. If both CAN rates are quiet, supported boards listen for J1850 PWM then VPW before requesting Mode 09 on a detected bus. Eligible scans continue to Honda and Mode 09 K-Line. On boards with battery sensing, classic Honda requires a reading above 7.45 V before its first engine search. If no engine ECU is identified, a fuel-cell match or confirmed CAN gateway stops the scan. Fuel-cell matches take priority. |
 | `vin show` | Read and display the full VIN |
+| `vin inventory` | Listen for 500 kbit/s CAN traffic, then send one i-HDS TesterPresent request if the bus is active. List responding VIN candidates in Selector order (`0E`, `10`, `11`, `07`) and report gateway `EF` if present. This command does not read a VIN. On CAN-only boards it is the only `vin` command. |
 | `canport obd` / `canport aux` | Choose where the next CAN open goes: the OBD socket (pins 6/14, default) or the AUX_CAN header J3 (pin 1 CAN-H, pin 2 CAN-L, pin 3 GND, no termination). `aux` is always listen-only, so a tapped bus is never driven. Only one CAN at a time. A reset goes back to `obd` |
 | `ble` | Show pairing status and, while a client is connected, what the connection settled on: ATT MTU, connection interval, latency, supervision timeout, PHY, and whether it is encrypted and bonded |
 | `ble pair` | Open the Bluetooth pairing window |

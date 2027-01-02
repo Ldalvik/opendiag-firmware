@@ -116,6 +116,7 @@ set(SUITES
     test_honda_kline
     test_honda_can_vin
     test_honda_can
+    test_ihds_can
     test_vin_read
     test_vin_can_bus
     test_obd_can_vin
@@ -202,6 +203,7 @@ set(test_honda_can_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/honda_can_vin.c)
 set(test_honda_can_FW ${test_honda_can_vin_FW} ${FW_DIR}/vin/honda_can.c
     ${FW_DIR}/vin/vin_can_bus.c
     ${FW_DIR}/frontend/isotp.c)
+set(test_ihds_can_FW ${FW_DIR}/vin/ihds_can.c ${FW_DIR}/vin/vin_can_bus.c)
 set(test_vin_read_FW ${FW_DIR}/vin/vin_read.c)
 set(test_vin_can_bus_FW ${FW_DIR}/vin/vin_can_bus.c)
 set(test_obd_can_vin_FW ${FW_DIR}/vin/vin.c ${FW_DIR}/vin/obd_can_vin.c)

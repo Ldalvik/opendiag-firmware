@@ -1805,8 +1805,8 @@ const shell_command_t commands[] = {
     {"calset", calset_command,
      "Write calibration constants. Usage: calset <field> <value>|all <value> "
      "..."},
+    {"vin", vin_command, "VIN discovery. Usage: " VIN_COMMAND_USAGE},
 #if OPENDIAG_HAS_KLINE
-    {"vin", vin_command, "Read VIN. Usage: vin [show]"},
     {"kline", kline_command,
      "K-Line. Usage: kline <hex>|stop|stats|clear|link|close|cfg [<name> "
      "<value>]"

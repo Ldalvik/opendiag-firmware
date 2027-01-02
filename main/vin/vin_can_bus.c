@@ -32,11 +32,11 @@ vin_status_t vin_can_init(vin_can_bus_t *s, const vin_owner_t *owner,
     return VIN_OK;
 }
 
-bool vin_can_active(vin_can_bus_t *s) {
+static bool vin_can_active(vin_can_bus_t *s) {
     return current(s) && !can_bus_aux() && vif_bus_is_open(OWNER, BUS);
 }
 
-vin_status_t vin_can_failure(vin_can_bus_t *s, vin_status_t status) {
+static vin_status_t vin_can_failure(vin_can_bus_t *s, vin_status_t status) {
     if (!current(s))
         return s->timed_out ? VIN_TIMEOUT : VIN_CANCELLED;
     return can_bus_aux() ? VIN_CANCELLED : status;
@@ -86,10 +86,8 @@ bool vin_can_diagnostic(uint32_t id) {
            (address & 0x1fff0000u) == 0x18db0000u;
 }
 
-vin_status_t vin_can_receive(vin_can_bus_t *s, bus_msg_t *msg, TickType_t wait,
-                             int *received) {
-    if (!vin_can_active(s))
-        return vin_can_failure(s, VIN_IO_ERROR);
+static vin_status_t receive_once(vin_can_bus_t *s, bus_msg_t *msg,
+                                 TickType_t wait, int *received) {
     int n = vif_bus_recv(OWNER, BUS, msg, wait);
     if (n == BUS_ERR_TIMEOUT)
         return VIN_ABSENT;
@@ -98,6 +96,21 @@ vin_status_t vin_can_receive(vin_can_bus_t *s, bus_msg_t *msg, TickType_t wait,
     s->sequence = msg->sequence;
     *received = n;
     return VIN_OK;
+}
+
+vin_status_t vin_can_receive_until(vin_can_bus_t *s, bus_msg_t *msg,
+                                   int64_t until, int *received) {
+    for (;;) {
+        if (!vin_can_active(s))
+            return vin_can_failure(s, VIN_IO_ERROR);
+        int64_t now = esp_timer_get_time();
+        if (now > until + 20000)
+            return VIN_IO_ERROR;
+        bool drain = now >= until;
+        vin_status_t status = receive_once(s, msg, drain ? 0 : 1, received);
+        if (status != VIN_ABSENT || drain)
+            return status;
+    }
 }
 
 vin_status_t vin_can_stamp(vin_can_bus_t *s, uint32_t stamp) {
@@ -121,7 +134,7 @@ vin_status_t vin_can_monitor(vin_can_bus_t *s, int64_t until) {
         bus_msg_t msg;
         bus_msg_init(&msg, data, sizeof(data));
         int n = 0;
-        vin_status_t status = vin_can_receive(s, &msg, drain ? 0 : 1, &n);
+        vin_status_t status = receive_once(s, &msg, drain ? 0 : 1, &n);
         if (status == VIN_ABSENT) {
             if (drain)
                 return traffic ? VIN_OK : VIN_ABSENT;

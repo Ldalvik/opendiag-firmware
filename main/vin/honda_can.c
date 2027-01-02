@@ -27,25 +27,15 @@ enum receive_mode { INVENTORY, RESPONSE };
  * and empty-operation semantics belong to HDS, not the shared CAN helper. */
 static vin_status_t receive(session_t *s, struct can_frame *frame,
                             int64_t until, enum receive_mode mode) {
-    for (unsigned drained = 0; drained < 4096;) {
-        if (!vin_can_active(&s->bus))
-            return vin_can_failure(&s->bus, VIN_IO_ERROR);
-        int64_t now = esp_timer_get_time();
-        if (now > until + 20000)
-            return VIN_IO_ERROR;
-        bool drain = now >= until;
+    for (unsigned drained = 0; drained < 4096; ++drained) {
         bus_msg_t msg;
         bus_msg_init(&msg, frame->data, sizeof(frame->data));
         int n = 0;
-        vin_status_t status = vin_can_receive(&s->bus, &msg, drain ? 0 : 1, &n);
-        if (status == VIN_ABSENT) {
-            if (drain)
-                return VIN_NO_ENGINE;
-            continue;
-        }
+        vin_status_t status = vin_can_receive_until(&s->bus, &msg, until, &n);
+        if (status == VIN_ABSENT)
+            return VIN_NO_ENGINE;
         if (status != VIN_OK)
             return status;
-        ++drained;
         if (mode == INVENTORY && (msg.id & ~0xffu) != RX_BASE)
             continue;
         status = vin_can_stamp(&s->bus, msg.timestamp_us);

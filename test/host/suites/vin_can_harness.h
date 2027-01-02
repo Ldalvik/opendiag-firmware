@@ -11,6 +11,7 @@
 typedef struct {
     unsigned opened, after_tx, delay;
     uint32_t due, status;
+    uint32_t tx_offset_us; /* RX time from TX completion, overrides delay. */
     bool scheduled, stale, future, lost;
     struct can_frame frame;
 } vc_event_t;
@@ -125,7 +126,15 @@ int vif_bus_recv(vif_owner_t owner, vif_bus_t bus, bus_msg_t *msg,
     if (vc.next < vc.count) {
         vc_event_t *event = &vc.events[vc.next];
         if (event->opened == vc.opens && event->after_tx <= vc.sends) {
-            if (!event->scheduled) {
+            if (event->tx_offset_us) {
+                /* Timer reads advance only the microsecond clock. Schedule
+                 * precise edges on the same clock as the TX timestamp. */
+                uint32_t stamp = vc.tx_end + event->tx_offset_us;
+                int32_t left =
+                    (int32_t)(stamp - (uint32_t)esp_timer_get_time());
+                event->due =
+                    fake_clock_ms() + (left > 0 ? (left + 999u) / 1000 : 0);
+            } else if (!event->scheduled) {
                 event->due = fake_clock_ms() + event->delay;
                 event->scheduled = true;
             }
@@ -141,6 +150,8 @@ int vif_bus_recv(vif_owner_t owner, vif_bus_t bus, bus_msg_t *msg,
                 vc.sequence += event->lost ? 2 : 1;
                 msg->sequence = vc.sequence;
                 msg->timestamp_us = (uint32_t)esp_timer_get_time();
+                if (event->tx_offset_us)
+                    msg->timestamp_us = vc.tx_end + event->tx_offset_us;
                 if (event->stale)
                     msg->timestamp_us = vc.tx_start;
                 if (event->future)
@@ -172,7 +183,7 @@ static unsigned vc_write(uint32_t id, const uint8_t data[8]) {
     memcpy(frame->data, data, 8);
     return vc.expected_count;
 }
-static vin_can_observation_t vc_seen(uint32_t rate) {
+static inline vin_can_observation_t vc_seen(uint32_t rate) {
     return (vin_can_observation_t){.owner = vc_owner,
                                    .deadline = esp_timer_get_time() +
                                                VIN_READ_TIMEOUT_US,
